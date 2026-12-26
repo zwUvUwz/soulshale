@@ -1076,14 +1076,18 @@ impl FeatureSet {
                 };
                 // Vanilla stops the server when a feature fails (a data pack feature reaching
                 // outside the region, #607); here the chunk goes on without that feature.
-                let scale = match self.scales.get(&id) {
-                    None => 1.0,
-                    Some(scale) => {
-                        if !factors_known && let Some(source) = &self.factors {
-                            source.factors(center, &mut factors[..self.factor_count]);
-                            factors_known = true;
+                let scale = if self.scales.is_empty() {
+                    1.0
+                } else {
+                    match self.scales.get(&id) {
+                        None => 1.0,
+                        Some(scale) => {
+                            if !factors_known && let Some(source) = &self.factors {
+                                source.factors(center, &mut factors[..self.factor_count]);
+                                factors_known = true;
+                            }
+                            scale.at(&factors)
                         }
-                        scale.at(&factors)
                     }
                 };
                 let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

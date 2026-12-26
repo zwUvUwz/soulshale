@@ -3,7 +3,7 @@
 
 use soulshale_base::jcast;
 use soulshale_data::names;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use rustc_hash::FxHashMap;
 
@@ -13,7 +13,6 @@ use soulshale_base::scratch::ScratchPool;
 use soulshale_chunk::BiomeId;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_datapack::LoadedPacks;
-use soulshale_platform::thread::lock_briefly;
 
 use super::context::MaterialRuleContext;
 use super::rule::{BelowSurface, FoldMode, FoldedRules, FoldedY, YBoundsInput};
@@ -224,14 +223,16 @@ pub struct MaterialSystem {
     pub(super) bounds_scratch: ScratchPool<SamplerContext>,
     /// The ore vein prefill buffers, reused per chunk.
     pub(super) ore_buffers: ScratchPool<Vec<f32>>,
+    /// The ore vein richness mask buffers, reused per chunk.
+    pub(super) ore_masks: ScratchPool<Vec<bool>>,
     eroded_badlands: Option<BiomeId>,
     frozen_ocean: Option<BiomeId>,
     deep_frozen_ocean: Option<BiomeId>,
     water: BlockId,
     snow_block: BlockState,
     packed_ice: BlockState,
-    /// The per-Y tables of `build_surface` by what they depend on.
-    fold_cache: Mutex<FxHashMap<FoldKey, FoldTables>>,
+    /// The per-Y tables of `build_surface` by what they depend on (read-mostly across threads).
+    fold_cache: RwLock<FxHashMap<FoldKey, FoldTables>>,
 }
 
 impl MaterialSystem {
@@ -291,6 +292,7 @@ impl MaterialSystem {
         Ok(Self {
             bounds_scratch: ScratchPool::default(),
             ore_buffers: ScratchPool::new(64),
+            ore_masks: ScratchPool::new(64),
             default_block,
             sea_level: settings.sea_level,
             generator_min_y: settings.min_y,
@@ -326,7 +328,7 @@ impl MaterialSystem {
             water: soulshale_data::block::ids::WATER,
             snow_block: default_state(names::block::SNOW_BLOCK),
             packed_ice: default_state(names::block::PACKED_ICE),
-            fold_cache: Mutex::default(),
+            fold_cache: RwLock::default(),
         })
     }
 
@@ -361,6 +363,7 @@ impl MaterialSystem {
     pub fn release_scratch(&self) {
         self.bounds_scratch.release();
         self.ore_buffers.release();
+        self.ore_masks.release();
     }
 
     /// A buffer of `len` values from the ore buffer pool (contents unspecified).
@@ -387,6 +390,37 @@ impl MaterialSystem {
         biome_at: &dyn Fn(i32, i32, i32) -> BiomeId,
         possible_biomes: &[BiomeId],
         terrain: &mut ColumnTerrain<'_>,
+    ) {
+        let mut column = Vec::new();
+        let mut kinds = Vec::new();
+        self.build_surface_with_scratch(
+            program,
+            samplers,
+            chunk,
+            biomes,
+            noise_volume,
+            biome_at,
+            possible_biomes,
+            terrain,
+            &mut column,
+            &mut kinds,
+        );
+    }
+
+    /// [`Self::build_surface`] reusing caller-owned `column` and `kinds` scratch buffers.
+    #[allow(clippy::too_many_arguments, reason = "hot path: plain inputs")]
+    pub(crate) fn build_surface_with_scratch(
+        &self,
+        program: &Program,
+        samplers: &mut SamplerContext,
+        chunk: &mut ProtoChunk,
+        biomes: &BiomeRegistry,
+        noise_volume: &DensityVolume,
+        biome_at: &dyn Fn(i32, i32, i32) -> BiomeId,
+        possible_biomes: &[BiomeId],
+        terrain: &mut ColumnTerrain<'_>,
+        column: &mut Vec<BlockState>,
+        kinds: &mut Vec<u8>,
     ) {
         let chunk_pos = chunk.pos();
         let min_block_x = chunk_pos.min_block_x();
@@ -439,8 +473,6 @@ impl MaterialSystem {
         // The same for blocks so deep in stone that every stone depth condition is false:
         // most blocks between a column's surface layers and its minimum surface level.
         let deep_in_stone = &tables.1;
-        let mut column: Vec<BlockState> = Vec::new();
-        let mut kinds: Vec<u8> = Vec::new();
 
         for x in 0..16 {
             for z in 0..16 {
@@ -478,8 +510,8 @@ impl MaterialSystem {
                 // before the rules run: every block is read before the rule of its own Y
                 // replaces it, and the look-ahead only reads blocks below.
                 column.clear();
-                chunk.column_states(block_x, block_z, end_y - 1, height, &mut column);
-                column_kinds(&column, &mut kinds);
+                chunk.column_states(block_x, block_z, end_y - 1, height, column);
+                column_kinds(column, kinds);
                 let kind_at = |y: i32| kinds[jcast::index(y - (end_y - 1))];
                 // Set once skipping is allowed for this column (see `surface_level_is_free`).
                 let mut min_surface_level = None;
@@ -499,7 +531,7 @@ impl MaterialSystem {
                         }
                         _ => {
                             if next_ceiling_stone_y >= y {
-                                next_ceiling_stone_y = ceiling_stone_below(&kinds, end_y, y);
+                                next_ceiling_stone_y = ceiling_stone_below(kinds, end_y, y);
                             }
 
                             stone_above_depth += 1;
@@ -513,7 +545,7 @@ impl MaterialSystem {
                                 && skip_stone_run(
                                     chunk,
                                     &context,
-                                    &column,
+                                    column,
                                     &column_tables,
                                     next_ceiling_stone_y,
                                     &mut y,
@@ -529,7 +561,7 @@ impl MaterialSystem {
                                 && y <= max_y
                                 && stone_above_depth > floor_reach
                                 && stone_below_depth > ceiling_reach
-                                && place_deep_in_stone(chunk, &context, &column, &column_tables, y)
+                                && place_deep_in_stone(chunk, &context, column, &column_tables, y)
                             {
                                 continue;
                             }
@@ -544,7 +576,7 @@ impl MaterialSystem {
                     }
                 }
 
-                Self::finish_column(&mut context, chunk, terrain, &kinds, block_x, block_z);
+                Self::finish_column(&mut context, chunk, terrain, kinds, block_x, block_z);
                 if Some(surface_biome) == self.frozen_ocean
                     || Some(surface_biome) == self.deep_frozen_ocean
                 {
@@ -713,10 +745,14 @@ impl MaterialSystem {
                 .map(|y| rules.fold_at(&self.rules, generation, ore_present, mode, y))
                 .collect()
         };
-        let cached = lock_briefly(&self.fold_cache).and_then(|cache| cache.get(&key).cloned());
+        let cached = self
+            .fold_cache
+            .try_read()
+            .ok()
+            .and_then(|cache| cache.get(&key).cloned());
         cached.unwrap_or_else(|| {
             let tables = Arc::new((fold(FoldMode::BelowSurface), fold(FoldMode::DeepInStone)));
-            if let Some(mut cache) = lock_briefly(&self.fold_cache) {
+            if let Ok(mut cache) = self.fold_cache.try_write() {
                 if cache.len() >= FOLD_CACHE_MAX {
                     cache.clear();
                 }

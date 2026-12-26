@@ -1145,6 +1145,10 @@ impl TerrainGenerator {
             dense,
             density,
             states,
+            fluid_marks,
+            column,
+            surface_column,
+            surface_kinds,
             blender,
             zoom,
         } = scratch;
@@ -1194,8 +1198,9 @@ impl TerrainGenerator {
         let noise_marks = chunk.take_post_processing();
         if steps.surface {
             let (min_y, height) = (chunk.min_y(), chunk.height());
-            let mut fluid_marks =
-                vec![0u64; (256 * usize::try_from(height).unwrap_or(0)).div_ceil(64)];
+            let words = (256 * usize::try_from(height).unwrap_or(0)).div_ceil(64);
+            fluid_marks.clear();
+            fluid_marks.resize(words, 0u64);
             for &(x, y, z) in &noise_marks {
                 let bit = fluid_mark_bit(x & 15, y, z & 15, min_y, height);
                 fluid_marks[bit / 64] |= 1 << (bit % 64);
@@ -1222,10 +1227,10 @@ impl TerrainGenerator {
                 uncarvable: &self.uncarvable,
                 dirt: self.dirt,
                 tops: &tops,
-                fluid_marks: &fluid_marks,
-                column: Vec::new(),
+                fluid_marks,
+                column: std::mem::take(column),
             };
-            self.material.build_surface(
+            self.material.build_surface_with_scratch(
                 &self.program,
                 ctx,
                 chunk,
@@ -1234,7 +1239,10 @@ impl TerrainGenerator {
                 &biome_at,
                 &possible,
                 &mut terrain,
+                surface_column,
+                surface_kinds,
             );
+            *column = terrain.column;
         } else {
             for (x, y, z) in noise_marks {
                 chunk.mark_post_processing(x, y, z);
@@ -1392,14 +1400,14 @@ impl TerrainGenerator {
         filter: Option<&crate::blending::CarvingFilter>,
     ) -> Option<CarvingMask> {
         const RANGE: i32 = 8;
+        const SIDE: usize = (2 * RANGE + 1) as usize;
         let pos = chunk.pos();
         let context =
             WorldGenerationContext::for_settings(&self.settings, chunk.min_y(), chunk.height());
         let mut resolver = self
             .biome_source
             .create_uncached_resolver(&self.program, &self.climate);
-        let side = (2 * RANGE + 1) as usize;
-        let mut source_carvers: Vec<&[CarverId]> = Vec::with_capacity(side * side);
+        let mut source_carvers: [&[CarverId]; SIDE * SIDE] = [&[]; SIDE * SIDE];
         if let Some(custom) = self.custom_biomes() {
             let quarts: Vec<[i32; 3]> = (-RANGE..=RANGE)
                 .flat_map(|dx| {
@@ -1408,12 +1416,14 @@ impl TerrainGenerator {
                 .collect();
             let mut biomes = vec![BiomeId::default(); quarts.len()];
             custom.biomes(&quarts, &mut biomes);
-            source_carvers.extend(biomes.into_iter().map(|b| {
-                self.biome_carvers
+            for (slot, b) in source_carvers.iter_mut().zip(biomes) {
+                *slot = self
+                    .biome_carvers
                     .get(usize::from(b))
-                    .map_or(&[][..], |c| &c[..])
-            }));
+                    .map_or(&[][..], |c| &c[..]);
+            }
         } else {
+            let mut i = 0;
             for dx in -RANGE..=RANGE {
                 for dz in -RANGE..=RANGE {
                     let biome = resolver.noise_biome_at_zero(
@@ -1421,14 +1431,15 @@ impl TerrainGenerator {
                         (pos.z + dz) << 2,
                         &self.carver_climates,
                     );
-                    source_carvers.push(&self.biome_carvers[usize::from(biome)]);
+                    source_carvers[i] = &self.biome_carvers[usize::from(biome)];
+                    i += 1;
                 }
             }
         }
         let lookup = |source: ChunkPos| {
             let dx = jcast::index(source.x - pos.x + RANGE);
             let dz = jcast::index(source.z - pos.z + RANGE);
-            source_carvers[dx * side + dz]
+            source_carvers[dx * SIDE + dz]
         };
         let mut mask = carve_chunk(
             &self.carvers,
@@ -1459,6 +1470,14 @@ struct TerrainScratch {
     density: Vec<f32>,
     /// The states of one column.
     states: Vec<BlockState>,
+    /// Reused fluid mark bitset for `build_surface`.
+    fluid_marks: Vec<u64>,
+    /// Reused carved column buffer for `ColumnTerrain`.
+    column: Vec<BlockState>,
+    /// Reused column states buffer for `build_surface`.
+    surface_column: Vec<BlockState>,
+    /// Reused block kinds buffer for `build_surface`.
+    surface_kinds: Vec<u8>,
     /// The blender bound to `ctx`.
     blender: Option<Arc<crate::blending::Blender>>,
     /// The biome zoom of the chunk being built.
@@ -1485,6 +1504,10 @@ impl Default for TerrainScratch {
             dense: Vec::new(),
             density: Vec::new(),
             states: Vec::new(),
+            fluid_marks: Vec::new(),
+            column: Vec::new(),
+            surface_column: Vec::new(),
+            surface_kinds: Vec::new(),
             blender: None,
             zoom: soulshale_chunk::biome_zoom::ChunkBiomeZoom::default(),
         }

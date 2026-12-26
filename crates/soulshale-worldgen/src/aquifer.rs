@@ -364,13 +364,13 @@ fn adjust_surface_level(level: i32) -> i32 {
 /// of which 4 × 4 are its own).
 #[derive(Debug)]
 pub struct SurfaceLevelCache {
-    pub(crate) levels: Mutex<FxHashMap<i64, i32>>,
+    pub(crate) levels: Box<[Mutex<FxHashMap<i64, i32>>]>,
     /// Fluid statuses of aquifer cells by the packed position of their centre, where a status
     /// depends on the position alone (point-exact cell functions and position-only levels):
     /// the aquifers of neighbouring chunks share most of their cells.
-    pub(crate) statuses: Mutex<FxHashMap<i64, FluidStatus>>,
-    /// Most levels and most statuses kept; a full map starts over.
-    max: usize,
+    pub(crate) statuses: Box<[Mutex<FxHashMap<i64, FluidStatus>>]>,
+    /// Most entries kept per shard; a full shard starts over.
+    max_per_shard: usize,
 }
 
 impl Default for SurfaceLevelCache {
@@ -380,52 +380,61 @@ impl Default for SurfaceLevelCache {
 }
 
 impl SurfaceLevelCache {
+    /// Shards so concurrent chunk workers rarely collide on `lock_briefly`.
+    const SHARDS: usize = 16;
     /// Most levels (and statuses) kept by default: about 2 MiB per map once full.
     const MAX: usize = 1 << 16;
+
+    #[inline]
+    fn shard_index(key: i64) -> usize {
+        let hash = key.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((hash >> 60) as usize) & (Self::SHARDS - 1)
+    }
 
     /// An empty cache that keeps `1 / 2^shift` of the default entries (small memory limits);
     /// what it no longer holds is computed again, with the same result.
     pub fn with_shift(shift: u32) -> Self {
+        let total = (Self::MAX >> shift).max(Self::SHARDS);
         Self {
-            levels: Mutex::default(),
-            statuses: Mutex::default(),
-            max: (Self::MAX >> shift).max(1),
+            levels: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+            statuses: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+            max_per_shard: (total / Self::SHARDS).max(1),
         }
     }
 
     /// The level at `key`, if an aquifer has sampled it.
     fn get(&self, key: i64) -> Option<i32> {
-        lock_briefly(&self.levels)?.get(&key).copied()
-    }
-
-    /// The known levels at `keys`, in their order.
-    fn get_all(&self, keys: &[i64], out: &mut Vec<Option<i32>>) {
-        let levels = lock_briefly(&self.levels);
-        out.extend((keys.iter()).map(|key| levels.as_ref()?.get(key).copied()));
+        let shard = &self.levels[Self::shard_index(key)];
+        lock_briefly(shard)?.get(&key).copied()
     }
 
     /// Adds sampled levels.
     fn insert_all(&self, entries: &[(i64, i32)]) {
-        let Some(mut levels) = lock_briefly(&self.levels) else {
-            return;
-        };
-        if levels.len() + entries.len() > self.max {
-            levels.clear();
+        for &(key, level) in entries {
+            let shard = &self.levels[Self::shard_index(key)];
+            let Some(mut levels) = lock_briefly(shard) else {
+                continue;
+            };
+            if levels.len() >= self.max_per_shard && !levels.contains_key(&key) {
+                levels.clear();
+            }
+            levels.insert(key, level);
         }
-        levels.extend(entries.iter().copied());
     }
 
     /// The status of the cell centred at `location`, if an aquifer has computed it.
     fn status(&self, location: i64) -> Option<FluidStatus> {
-        lock_briefly(&self.statuses)?.get(&location).copied()
+        let shard = &self.statuses[Self::shard_index(location)];
+        lock_briefly(shard)?.get(&location).copied()
     }
 
     /// Adds the computed status of the cell centred at `location`.
     fn insert_status(&self, location: i64, status: FluidStatus) {
-        let Some(mut statuses) = lock_briefly(&self.statuses) else {
+        let shard = &self.statuses[Self::shard_index(location)];
+        let Some(mut statuses) = lock_briefly(shard) else {
             return;
         };
-        if statuses.len() >= self.max {
+        if statuses.len() >= self.max_per_shard && !statuses.contains_key(&location) {
             statuses.clear();
         }
         statuses.insert(location, status);
@@ -636,23 +645,50 @@ impl NoiseBasedAquifer {
         );
         let surface = self.functions.surface_level;
         let key_of = |x: i32, z: i32| ChunkPos::new(volume.block_x(x), volume.block_z(z)).as_long();
+        let len = volume.len();
         // Most of these columns were sampled for neighbouring chunks before: only the others
         // are sampled, one by one (a point exact function has the same values either way).
-        let mut known = Vec::new();
+        let mut keys_stack = [0_i64; 144];
+        let mut keys_heap = Vec::new();
+        let keys: &mut [i64] = if len <= keys_stack.len() {
+            &mut keys_stack[..len]
+        } else {
+            keys_heap.resize(len, 0);
+            &mut keys_heap
+        };
+        let mut i = 0;
+        for z in 0..volume.size_z {
+            for x in 0..volume.size_x {
+                keys[i] = key_of(x, z);
+                i += 1;
+            }
+        }
+        let mut known_stack = [None; 144];
+        let mut known_heap = Vec::new();
+        let known: &mut [Option<i32>] = if len <= known_stack.len() {
+            &mut known_stack[..len]
+        } else {
+            known_heap.resize(len, None);
+            &mut known_heap
+        };
+        let mut any_known = false;
         if let Some(shared) = &self.shared_levels {
-            let keys: Vec<i64> = (0..volume.size_z)
-                .flat_map(|z| (0..volume.size_x).map(move |x| key_of(x, z)))
-                .collect();
-            shared.get_all(&keys, &mut known);
+            for (&key, slot) in keys.iter().zip(known.iter_mut()) {
+                let hit = shared.get(key);
+                any_known |= hit.is_some();
+                *slot = hit;
+            }
         }
         let mut max_y = i32::MIN;
-        if known.iter().any(Option::is_some) {
-            let mut sampled = Vec::new();
-            let mut known = known.into_iter();
+        if any_known {
+            let mut sampled_stack = [(0_i64, 0_i32); 144];
+            let mut sampled_heap = Vec::new();
+            let mut sampled_len = 0_usize;
+            let mut idx = 0;
             for z in 0..volume.size_z {
                 for x in 0..volume.size_x {
-                    let key = key_of(x, z);
-                    let surface_level = known.next().flatten().unwrap_or_else(|| {
+                    let key = keys[idx];
+                    let surface_level = known[idx].unwrap_or_else(|| {
                         let level = floor_f(program.sample_value(
                             ctx,
                             surface,
@@ -660,32 +696,60 @@ impl NoiseBasedAquifer {
                             0,
                             volume.block_z(z),
                         ));
-                        sampled.push((key, level));
+                        if len <= sampled_stack.len() {
+                            sampled_stack[sampled_len] = (key, level);
+                            sampled_len += 1;
+                        } else {
+                            sampled_heap.push((key, level));
+                        }
                         level
                     });
                     self.surface_level_cache.insert(key, surface_level);
                     max_y = max_y.max(surface_level);
+                    idx += 1;
                 }
             }
             if let Some(shared) = &self.shared_levels {
-                shared.insert_all(&sampled);
+                if len <= sampled_stack.len() {
+                    shared.insert_all(&sampled_stack[..sampled_len]);
+                } else {
+                    shared.insert_all(&sampled_heap);
+                }
             }
             return max_y;
         }
-        let mut buffer = vec![0.0_f32; volume.len()];
-        program.sample_volume(ctx, surface, &mut buffer, &volume);
-        let mut sampled = Vec::with_capacity(volume.len());
+        let mut buffer_stack = [0.0_f32; 144];
+        let mut buffer_heap = Vec::new();
+        let buffer: &mut [f32] = if len <= buffer_stack.len() {
+            &mut buffer_stack[..len]
+        } else {
+            buffer_heap.resize(len, 0.0);
+            &mut buffer_heap
+        };
+        program.sample_volume(ctx, surface, buffer, &volume);
+        let mut sampled_stack = [(0_i64, 0_i32); 144];
+        let mut sampled_heap = Vec::new();
+        let mut idx = 0;
         for z in 0..volume.size_z {
             for x in 0..volume.size_x {
                 let surface_level = floor_f(buffer[volume.index(x, 0, z)]);
-                let key = key_of(x, z);
+                let key = keys[idx];
                 self.surface_level_cache.insert(key, surface_level);
-                sampled.push((key, surface_level));
+                if len <= sampled_stack.len() {
+                    sampled_stack[idx] = (key, surface_level);
+                } else {
+                    sampled_heap.push((key, surface_level));
+                }
                 max_y = max_y.max(surface_level);
+                idx += 1;
             }
         }
         if let Some(shared) = &self.shared_levels {
-            shared.insert_all(&sampled);
+            if len <= sampled_stack.len() {
+                shared.insert_all(&sampled_stack[..len]);
+            } else {
+                shared.insert_all(&sampled_heap);
+            }
         }
         max_y
     }

@@ -7,8 +7,6 @@ use soulshale_base::jcast;
 use soulshale_base::math::floor;
 use soulshale_base::random::RandomSource;
 
-#[cfg(target_arch = "x86_64")]
-use super::gradient::GRADIENT;
 use super::gradient::{GradientNoise, dot_xz, smoothstep, wrap};
 use super::lanes::F32x4;
 use super::stack::Octave;
@@ -152,6 +150,8 @@ impl Rows {
 
 /// The points of a volume `add_to_volume` computes: all, or those of a mask.
 trait Points: Copy {
+    /// Whether every point of the volume is needed (enables branchless full-group loops).
+    const ALL: bool = false;
     /// Whether any point of the column starting at `start` (`len` points) is needed.
     fn any(self, start: usize, len: usize) -> bool;
     /// The points of the column starting at `start` (`len` points), indexed from 0.
@@ -165,6 +165,8 @@ trait Points: Copy {
 struct All;
 
 impl Points for All {
+    const ALL: bool = true;
+
     #[inline(always)]
     fn any(self, _: usize, _: usize) -> bool {
         true
@@ -314,6 +316,43 @@ fn add_columns_4<P: Points>(
         let mut cells = Cells::default();
         let (mut xz, mut gy) = ([F32x4::splat(0.0); 8], [F32x4::splat(0.0); 8]);
         let mut last_floor_y = i32::MIN;
+        if P::ALL && count == LANES {
+            for index_y in 0..size_y {
+                let row = rows.get(index_y, || row_of(jcast::len(index_y)));
+                if last_floor_y != row.floor {
+                    for (l, lane) in lanes.iter().enumerate() {
+                        if let Some(column) = lane {
+                            cells.set(l, noise, column, row.floor);
+                        }
+                    }
+                    for corner in 0..8 {
+                        xz[corner] = F32x4::new(cells.xz[corner]);
+                        gy[corner] = F32x4::new(cells.gy[corner]);
+                    }
+                    last_floor_y = row.floor;
+                }
+                let (ry, ry1) = (F32x4::splat(row.relative), F32x4::splat(row.relative - 1.0));
+                let corner = |i: usize, ry: F32x4| xz[i].add(gy[i].mul(ry));
+                let alpha_y = F32x4::splat(row.alpha);
+                let lerp2 = |x00: F32x4, x10: F32x4, x01: F32x4, x11: F32x4| {
+                    F32x4::lerp(
+                        alpha_y,
+                        F32x4::lerp(alpha_x, x00, x10),
+                        F32x4::lerp(alpha_x, x01, x11),
+                    )
+                };
+                let value = F32x4::lerp(
+                    alpha_z,
+                    lerp2(corner(0, ry), corner(1, ry), corner(2, ry1), corner(3, ry1)),
+                    lerp2(corner(4, ry), corner(5, ry), corner(6, ry1), corner(7, ry1)),
+                );
+                let values = amplitude.mul(value).to_array();
+                for (l, value) in values.into_iter().enumerate() {
+                    group[l * size_y + index_y] += value;
+                }
+            }
+            continue;
+        }
         for index_y in 0..size_y {
             let mut needed = [false; LANES];
             for ((need, lane), lane_points) in needed.iter_mut().zip(&lanes).zip(lane_points) {
@@ -367,45 +406,59 @@ fn add_columns_4<P: Points>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::{
-        __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_blendv_ps,
-        _mm256_castsi256_ps, _mm256_i32gather_epi32, _mm256_mul_ps, _mm256_permutevar8x32_ps,
-        _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps, _mm256_slli_epi32, _mm256_srli_epi32,
-        _mm256_sub_ps,
+        __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256,
+        _mm256_andnot_ps, _mm256_blendv_ps, _mm256_castsi256_ps, _mm256_i32gather_epi32,
+        _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_sllv_epi32, _mm256_srai_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_sub_ps,
+        _mm256_xor_ps,
     };
 
     use super::super::lanes::{Avx2, convert};
-    use super::{Column, DensityVolume, GRADIENT, GradientNoise, Points, Rows, column_at};
+    use super::{Column, DensityVolume, GradientNoise, Points, Rows, column_at};
     use soulshale_base::jcast;
 
     const LANES: usize = 8;
 
-    /// One component of the gradients of 16 indices, split in two halves of eight.
-    #[derive(Clone, Copy)]
-    struct Component(__m256, __m256);
+    // Bit-reversed 16-bit masks shifted to bit 16..31 so `_mm256_sllv_epi32(mask, g)` places
+    // bit `g` of `GRADIENT[0..16]` directly at bit 31 (sign bit). Eliminates 6 YMM registers
+    // and double-`vpermps` table lookups per component while preserving exact IEEE-754 bits.
+    const GX_ZERO: i32 = 0x00F5_0000_u32.cast_signed(); // indices {8,9,10,11,13,15}
+    const GX_NEG: i32 = 0x5502_0000_u32.cast_signed(); // indices {1,3,5,7,14}
+    const GZ_ZERO: i32 = 0xF00A_0000_u32.cast_signed(); // indices {0,1,2,3,12,14}
+    const GZ_NEG: i32 = 0x0331_0000_u32.cast_signed(); // indices {6,7,10,11,15}
+    const GY_ZERO: i32 = 0x0F00_0000_u32.cast_signed(); // indices {4,5,6,7}
+    const GY_NEG: i32 = 0x3055_0000_u32.cast_signed(); // indices {2,3,9,11,13,15}
 
-    impl Component {
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn of(component: usize) -> Self {
-            let half = |from: usize| -> __m256 {
-                convert::m256(std::array::from_fn(|i| GRADIENT[from + i][component]))
-            };
-            Self(half(0), half(8))
-        }
+    /// Exact IEEE-754 `g * v` for `g in {-1.0, +0.0, +1.0}` without table lookups (including
+    /// signed zero when `g == 0.0`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn grad_mul(v: __m256, g: __m256i, zero_mask: i32, neg_mask: i32, sign_bit: __m256) -> __m256 {
+        let z = _mm256_castsi256_ps(_mm256_srai_epi32::<31>(_mm256_sllv_epi32(
+            _mm256_set1_epi32(zero_mask),
+            g,
+        )));
+        let n = _mm256_and_ps(
+            _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(neg_mask), g)),
+            sign_bit,
+        );
+        let signed_zero = _mm256_and_ps(v, sign_bit);
+        _mm256_blendv_ps(_mm256_xor_ps(v, n), signed_zero, z)
+    }
 
-        /// The component of the gradients at `index` (`0..16`) per lane.
-        #[inline]
-        #[target_feature(enable = "avx2")]
-        fn at(self, index: __m256i) -> __m256 {
-            let low = _mm256_permutevar8x32_ps(self.0, index);
-            let high = _mm256_permutevar8x32_ps(self.1, index);
-            // Bit 3 of the index, moved to the sign bit, picks the half.
-            _mm256_blendv_ps(
-                low,
-                high,
-                _mm256_castsi256_ps(_mm256_slli_epi32::<28>(index)),
-            )
-        }
+    /// Exact `GRADIENT[g][1]` in `{-1.0, +0.0, +1.0}` without table lookups.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn grad_y_val(g: __m256i, one: __m256, sign_bit: __m256) -> __m256 {
+        let z = _mm256_castsi256_ps(_mm256_srai_epi32::<31>(_mm256_sllv_epi32(
+            _mm256_set1_epi32(GY_ZERO),
+            g,
+        )));
+        let n = _mm256_and_ps(
+            _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(GY_NEG), g)),
+            sign_bit,
+        );
+        _mm256_xor_ps(_mm256_andnot_ps(z, one), n)
     }
 
     #[inline]
@@ -444,6 +497,55 @@ mod avx2 {
         unsafe { kernel(noise, buffer, volume, xz_scale, amplitude, points, row_of) }
     }
 
+    /// Updates the eight corner dot-product bases (`xz`) and Y gradients (`gy`) for `floor_y`.
+    #[allow(clippy::too_many_arguments, reason = "AVX2 lane state registers")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn fill_cells(
+        pairs: &[u32; 256],
+        x0: __m256i,
+        x1: __m256i,
+        floor_y: i32,
+        floor_z: __m256i,
+        rx: __m256,
+        rx1: __m256,
+        rz: __m256,
+        rz1: __m256,
+        xz: &mut [__m256; 8],
+        gy: &mut [__m256; 8],
+    ) {
+        let low_byte = _mm256_set1_epi32(0xFF);
+        let low_nibble = _mm256_set1_epi32(15);
+        let one = _mm256_set1_ps(1.0);
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let floor_y = _mm256_set1_epi32(floor_y);
+        let xy0 = gather_pairs(pairs, _mm256_add_epi32(x0, floor_y));
+        let xy1 = gather_pairs(pairs, _mm256_add_epi32(x1, floor_y));
+        let first = |p: __m256i| _mm256_and_si256(p, low_byte);
+        let second = |p: __m256i| _mm256_and_si256(_mm256_srli_epi32::<8>(p), low_byte);
+        let corners = [
+            (first(xy0), rx),
+            (first(xy1), rx1),
+            (second(xy0), rx),
+            (second(xy1), rx1),
+        ];
+        for (i, (xy, cx)) in corners.into_iter().enumerate() {
+            let xyz = gather_pairs(pairs, _mm256_add_epi32(xy, floor_z));
+            let g = _mm256_and_si256(_mm256_srli_epi32::<16>(xyz), low_nibble);
+            let g1 = _mm256_and_si256(_mm256_srli_epi32::<24>(xyz), low_nibble);
+            xz[i] = _mm256_add_ps(
+                grad_mul(cx, g, GX_ZERO, GX_NEG, sign_bit),
+                grad_mul(rz, g, GZ_ZERO, GZ_NEG, sign_bit),
+            );
+            gy[i] = grad_y_val(g, one, sign_bit);
+            xz[i + 4] = _mm256_add_ps(
+                grad_mul(cx, g1, GX_ZERO, GX_NEG, sign_bit),
+                grad_mul(rz1, g1, GZ_ZERO, GZ_NEG, sign_bit),
+            );
+            gy[i + 4] = grad_y_val(g1, one, sign_bit);
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     fn kernel<P: Points>(
         noise: &GradientNoise,
@@ -462,10 +564,6 @@ mod avx2 {
         }
         let mut rows = Rows::new(size_y);
         let amplitude = _mm256_set1_ps(amplitude);
-        let (grad_x, grad_y, grad_z) = (Component::of(0), Component::of(1), Component::of(2));
-        let low_byte = _mm256_set1_epi32(0xFF);
-        let low_nibble = _mm256_set1_epi32(15);
-        let pair = |index: __m256i| gather_pairs(&noise.pairs, index);
         for (group_index, group) in buffer[..columns * size_y]
             .chunks_mut(LANES * size_y)
             .enumerate()
@@ -514,6 +612,63 @@ mod avx2 {
             let (alpha_x, alpha_z) = (convert::m256(alpha_x), convert::m256(alpha_z));
             let (mut xz, mut gy) = ([_mm256_setzero_ps(); 8], [_mm256_setzero_ps(); 8]);
             let mut last_floor_y = i32::MIN;
+            let eval_row = |row_rel: f32,
+                            row_alpha: f32,
+                            xz: &[__m256; 8],
+                            gy: &[__m256; 8]| {
+                let ry = _mm256_set1_ps(row_rel);
+                let ry1 = _mm256_set1_ps(row_rel - 1.0);
+                let corner = |i: usize, ry: __m256| _mm256_add_ps(xz[i], _mm256_mul_ps(gy[i], ry));
+                let alpha_y = _mm256_set1_ps(row_alpha);
+                let lerp2 = |x00: __m256, x10: __m256, x01: __m256, x11: __m256| {
+                    lerp(alpha_y, lerp(alpha_x, x00, x10), lerp(alpha_x, x01, x11))
+                };
+                _mm256_mul_ps(
+                    amplitude,
+                    lerp(
+                        alpha_z,
+                        lerp2(corner(0, ry), corner(1, ry), corner(2, ry1), corner(3, ry1)),
+                        lerp2(corner(4, ry), corner(5, ry), corner(6, ry1), corner(7, ry1)),
+                    ),
+                )
+            };
+            if P::ALL && count == LANES {
+                // Full unmasked 8-column group: skip Option/needed checks and branchless store.
+                for index_y in 0..size_y {
+                    let row = rows.get(index_y, || row_of(jcast::len(index_y)));
+                    if last_floor_y != row.floor {
+                        fill_cells(
+                            &noise.pairs,
+                            x0,
+                            x1,
+                            row.floor,
+                            floor_z,
+                            rx,
+                            rx1,
+                            rz,
+                            rz1,
+                            &mut xz,
+                            &mut gy,
+                        );
+                        last_floor_y = row.floor;
+                    }
+                    let scaled = eval_row(row.relative, row.alpha, &xz, &gy);
+                    if size_y == 1 {
+                        // SAFETY: `count == LANES` and `size_y == 1`, so `group` holds exactly 8 `f32`s.
+                        unsafe {
+                            let ptr = group.as_mut_ptr();
+                            let acc = _mm256_add_ps(_mm256_loadu_ps(ptr), scaled);
+                            _mm256_storeu_ps(ptr, acc);
+                        }
+                    } else {
+                        let values = convert::from_m256(scaled);
+                        for (l, value) in values.into_iter().enumerate() {
+                            group[l * size_y + index_y] += value;
+                        }
+                    }
+                }
+                continue;
+            }
             for index_y in 0..size_y {
                 let mut needed = [false; LANES];
                 for ((need, lane), lane_points) in needed.iter_mut().zip(&lanes).zip(lane_points) {
@@ -524,49 +679,22 @@ mod avx2 {
                 }
                 let row = rows.get(index_y, || row_of(jcast::len(index_y)));
                 if last_floor_y != row.floor {
-                    // `Cells::set` of every lane.
-                    let floor_y = _mm256_set1_epi32(row.floor);
-                    let xy0 = pair(_mm256_add_epi32(x0, floor_y));
-                    let xy1 = pair(_mm256_add_epi32(x1, floor_y));
-                    let first = |p: __m256i| _mm256_and_si256(p, low_byte);
-                    let second = |p: __m256i| _mm256_and_si256(_mm256_srli_epi32::<8>(p), low_byte);
-                    let corners = [
-                        (first(xy0), rx),
-                        (first(xy1), rx1),
-                        (second(xy0), rx),
-                        (second(xy1), rx1),
-                    ];
-                    for (i, (xy, cx)) in corners.into_iter().enumerate() {
-                        let xyz = pair(_mm256_add_epi32(xy, floor_z));
-                        let g = _mm256_and_si256(_mm256_srli_epi32::<16>(xyz), low_nibble);
-                        let g1 = _mm256_and_si256(_mm256_srli_epi32::<24>(xyz), low_nibble);
-                        // `dot_xz`: `g[0] * x + g[2] * z`.
-                        xz[i] = _mm256_add_ps(
-                            _mm256_mul_ps(grad_x.at(g), cx),
-                            _mm256_mul_ps(grad_z.at(g), rz),
-                        );
-                        gy[i] = grad_y.at(g);
-                        xz[i + 4] = _mm256_add_ps(
-                            _mm256_mul_ps(grad_x.at(g1), cx),
-                            _mm256_mul_ps(grad_z.at(g1), rz1),
-                        );
-                        gy[i + 4] = grad_y.at(g1);
-                    }
+                    fill_cells(
+                        &noise.pairs,
+                        x0,
+                        x1,
+                        row.floor,
+                        floor_z,
+                        rx,
+                        rx1,
+                        rz,
+                        rz1,
+                        &mut xz,
+                        &mut gy,
+                    );
                     last_floor_y = row.floor;
                 }
-                let ry = _mm256_set1_ps(row.relative);
-                let ry1 = _mm256_set1_ps(row.relative - 1.0);
-                let corner = |i: usize, ry: __m256| _mm256_add_ps(xz[i], _mm256_mul_ps(gy[i], ry));
-                let alpha_y = _mm256_set1_ps(row.alpha);
-                let lerp2 = |x00: __m256, x10: __m256, x01: __m256, x11: __m256| {
-                    lerp(alpha_y, lerp(alpha_x, x00, x10), lerp(alpha_x, x01, x11))
-                };
-                let value = lerp(
-                    alpha_z,
-                    lerp2(corner(0, ry), corner(1, ry), corner(2, ry1), corner(3, ry1)),
-                    lerp2(corner(4, ry), corner(5, ry), corner(6, ry1), corner(7, ry1)),
-                );
-                let values = convert::from_m256(_mm256_mul_ps(amplitude, value));
+                let values = convert::from_m256(eval_row(row.relative, row.alpha, &xz, &gy));
                 for (l, (need, value)) in needed.into_iter().zip(values).enumerate() {
                     if need {
                         group[l * size_y + index_y] += value;

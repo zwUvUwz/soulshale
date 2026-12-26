@@ -51,7 +51,7 @@ pub(super) struct MaterialRuleContext<'a> {
     pub(super) surface_depth: i32,
     /// The surface noise of the 16 × 16 columns of the chunk at `surface_noise_at`
     /// (index `x + z * 16`), sampled in one batch.
-    surface_noise: Box<[f32; 256]>,
+    surface_noise: [f32; 256],
     surface_noise_at: Option<(i32, i32)>,
     surface_secondary_update: u64,
     surface_secondary: f64,
@@ -134,10 +134,12 @@ impl<'a> MaterialRuleContext<'a> {
         rules: &'a FoldedRules,
         biome_folds: Vec<Option<bool>>,
     ) -> Self {
+        let mut ore_present = 0_u32;
         let ore_densities: Vec<OreBuffers> = system
             .ore_vein_fns
             .iter()
-            .map(|fns| {
+            .enumerate()
+            .map(|(vein, fns)| {
                 let mut volume = fns.prefill_volume(&expected_volume, system.ore_y_period);
                 // A vein whose density is proven not to be positive anywhere in the chunk
                 // places nothing: its density is never above zero and its richness never
@@ -172,29 +174,43 @@ impl<'a> MaterialRuleContext<'a> {
                     }
                     system.bounds_scratch.give(scratch);
                 }
+                let mut inside = false;
                 let values = volume.filter(|_| !absent).map(|volume| {
                     // Every value is written: the reused buffer is not cleared.
                     let mut density = system.ore_buffer(volume.len());
                     program.sample_volume(samplers, fns.density, &mut density, &volume);
-                    // The richness is only read where the density is above zero (or NaN, which
-                    // passes that test), and nothing else reads its cache cells.
-                    let mask: Vec<bool> = density.iter().map(|&d| d > 0.0 || d.is_nan()).collect();
                     // Read only where the density is above zero (or NaN): only those are
                     // written.
                     let mut richness = system.ore_buffer(volume.len());
                     if !system.ore_cells_private {
+                        inside = density.iter().any(|&d| (d > 0.0) | d.is_nan());
                         program.sample_volume(samplers, fns.richness, &mut richness, &volume);
-                    } else if mask.contains(&true) {
-                        program.sample_volume_masked(
-                            samplers,
-                            fns.richness,
-                            &mut richness,
-                            &volume,
-                            &mask,
-                        );
+                    } else {
+                        let mut mask = system.ore_masks.take_or(Vec::new);
+                        mask.clear();
+                        mask.reserve(density.len());
+                        for &d in &density {
+                            let hit = (d > 0.0) | d.is_nan();
+                            inside |= hit;
+                            mask.push(hit);
+                        }
+                        if inside {
+                            program.sample_volume_masked(
+                                samplers,
+                                fns.richness,
+                                &mut richness,
+                                &volume,
+                                &mask,
+                            );
+                        }
+                        system.ore_masks.give(mask);
                     }
                     [density, richness]
                 });
+                let outside = fns.y_range.map_or(0.0, |r| r.2);
+                if (inside || outside.is_nan() || outside > 0.0) && vein < 32 {
+                    ore_present |= 1 << vein;
+                }
                 OreBuffers {
                     volume,
                     values,
@@ -203,17 +219,6 @@ impl<'a> MaterialRuleContext<'a> {
                 }
             })
             .collect();
-        let mut ore_present = 0;
-        for (vein, (buffers, fns)) in ore_densities.iter().zip(&system.ore_vein_fns).enumerate() {
-            let outside = fns.y_range.map_or(0.0, |r| r.2);
-            let inside = buffers
-                .values
-                .as_ref()
-                .is_some_and(|values| values[0].iter().any(|&d| (d > 0.0) | d.is_nan()));
-            if (inside || outside.is_nan() || outside > 0.0) && vein < 32 {
-                ore_present |= 1 << vein;
-            }
-        }
         Self {
             system,
             program,
@@ -243,7 +248,7 @@ impl<'a> MaterialRuleContext<'a> {
             surface_gradient_x: 0,
             surface_gradient_z: 0,
             surface_depth: 0,
-            surface_noise: Box::new([0.0; 256]),
+            surface_noise: [0.0; 256],
             surface_noise_at: None,
             surface_secondary_update: 0,
             surface_secondary: 0.0,

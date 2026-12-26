@@ -62,10 +62,20 @@ fn a_chunk_never_waits_for_a_locked_cache() {
         let climates: Vec<_> = (generator.carver_climates.shards.iter())
             .map(|shard| shard.lock().unwrap())
             .collect();
-        let levels = generator.surface_levels.levels.lock().unwrap();
-        let statuses = generator.surface_levels.statuses.lock().unwrap();
-        let corners = generator.corners.lock();
-        let plans = generator.carver_plans.lock();
+        let levels: Vec<_> = generator
+            .surface_levels
+            .levels
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        let statuses: Vec<_> = generator
+            .surface_levels
+            .statuses
+            .iter()
+            .map(|shard| shard.lock().unwrap())
+            .collect();
+        let corners = generator.corners.lock_all();
+        let plans = generator.carver_plans.lock_all();
         let generator = &generator;
         scope.spawn(move || tx.send(terrain(generator)));
         let made = rx.recv_timeout(Duration::from_secs(60));

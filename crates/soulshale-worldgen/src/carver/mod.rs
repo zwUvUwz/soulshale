@@ -363,11 +363,20 @@ impl Cuts for CarverPlan {
 /// The [`CarverPlan`]s of a generator's source chunks, shared by the chunks they reach (each
 /// source is carved into the 17 × 17 chunks around it). One cache serves one seed and one
 /// generation context.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CarverPlans {
-    plans: Mutex<PlanCache>,
+    pub(crate) shards: Box<[Mutex<PlanCache>]>,
     /// How often the carvers start ([`Self::set_rules`]); the plans follow them.
     rules: CarverRules,
+}
+
+impl Default for CarverPlans {
+    fn default() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+            rules: CarverRules::default(),
+        }
+    }
 }
 
 /// The plans by packed source position, per carver list (the list comes from a biome lookup
@@ -379,13 +388,26 @@ pub(crate) struct PlanCache {
 }
 
 impl CarverPlans {
-    /// Most cuts kept (about 5 MiB); beyond, only the sources near the chunk being carved stay.
-    const MAX_CUTS: usize = 1 << 16;
+    /// Shards so concurrent chunk workers rarely collide while keeping per-shard capacity large
+    /// enough that cave/canyon clusters do not thrash evictions.
+    const SHARDS: usize = 8;
+    /// Most cuts kept across all shards (about 5 MiB); beyond, only nearby sources stay.
+    const MAX_CUTS_PER_SHARD: usize = (1 << 16) / Self::SHARDS;
     /// Chunks (on each axis) from the chunk being carved within which sources stay.
     const KEEP_RANGE: i32 = SOURCE_RANGE + 4;
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, PlanCache> {
-        self.plans.lock().unwrap_or_else(PoisonError::into_inner)
+    #[inline]
+    fn shard_index(key: i64) -> usize {
+        let hash = key.cast_unsigned().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((hash >> 61) as usize) & (Self::SHARDS - 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, PlanCache>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
     }
 
     /// Plans with `rules` from now on (dropping the plans made before).
@@ -397,7 +419,9 @@ impl CarverPlans {
     /// Drops every cached plan (and the map's memory): they are recomputed from their source
     /// position when needed again.
     pub fn clear(&self) {
-        *self.lock() = PlanCache::default();
+        for shard in &self.shards {
+            *shard.lock().unwrap_or_else(PoisonError::into_inner) = PlanCache::default();
+        }
     }
 
     /// The plan of `source` with `carvers` for carving `chunk`; `None` if it depends on more
@@ -417,7 +441,8 @@ impl CarverPlans {
         context: &WorldGenerationContext,
     ) -> Option<Arc<CarverPlan>> {
         let key = source.as_long();
-        if let Some(cache) = lock_briefly(&self.plans)
+        let shard = &self.shards[Self::shard_index(key)];
+        if let Some(cache) = lock_briefly(shard)
             && let Some(entries) = cache.sources.get(&key)
             && let Some((_, plan)) = entries.iter().find(|(ids, _)| **ids == *carvers)
         {
@@ -436,10 +461,10 @@ impl CarverPlans {
         plan.cuts.shrink_to_fit();
         let cuts = plan.cuts.len();
         let plan = (!random.drew_gaussian).then(|| Arc::new(plan));
-        let Some(mut cache) = lock_briefly(&self.plans) else {
+        let Some(mut cache) = lock_briefly(shard) else {
             return plan;
         };
-        if cache.cuts + cuts > Self::MAX_CUTS {
+        if cache.cuts + cuts > Self::MAX_CUTS_PER_SHARD {
             let near = |key: &i64| {
                 let pos = ChunkPos::from_long(*key);
                 (pos.x - chunk.x).abs() <= Self::KEEP_RANGE
@@ -452,7 +477,7 @@ impl CarverPlans {
                 .flatten()
                 .map(|(_, plan)| plan.as_ref().map_or(0, |plan| plan.cuts.len()))
                 .sum();
-            if cache.cuts + cuts > Self::MAX_CUTS {
+            if cache.cuts + cuts > Self::MAX_CUTS_PER_SHARD {
                 cache.sources.clear();
                 cache.cuts = 0;
             }

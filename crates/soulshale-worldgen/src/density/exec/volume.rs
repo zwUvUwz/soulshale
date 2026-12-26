@@ -75,10 +75,14 @@ impl Program {
                 self.volume_masked(ctx, shift_z, &mut shift_z_buffer, v, mask);
                 let noise = self.noise(noise);
                 let mut index = 0;
+                // Cache the previous exact (nx, ny, nz) sample in each column: 2D shifted noises
+                // (e.g. climate temperature/humidity/continents/erosion/weirdness with y_scale=0
+                // and Y-invariant shifts) repeat the exact same input across every Y row.
                 for z in 0..v.size_z {
                     let base_z = f64::from(v.block_z(z)) * xz_scale;
                     for x in 0..v.size_x {
                         let base_x = f64::from(v.block_x(x)) * xz_scale;
+                        let mut last: Option<(u64, u64, u64, f32)> = None;
                         for y in 0..v.size_y {
                             if !needed(mask, index) {
                                 index += 1;
@@ -87,7 +91,16 @@ impl Program {
                             let nx = base_x + f64::from(out[index]);
                             let ny = f64::from(v.block_y(y)) * y_scale;
                             let nz = base_z + f64::from(shift_z_buffer[index]);
-                            out[index] = noise.get(nx, ny, nz);
+                            let (bx, by, bz) = (nx.to_bits(), ny.to_bits(), nz.to_bits());
+                            let val = match last {
+                                Some((lx, ly, lz, v)) if lx == bx && ly == by && lz == bz => v,
+                                _ => {
+                                    let v = noise.get(nx, ny, nz);
+                                    last = Some((bx, by, bz, v));
+                                    v
+                                }
+                            };
+                            out[index] = val;
                             index += 1;
                         }
                     }
@@ -113,6 +126,7 @@ impl Program {
                     let base_z = f64::from(v.block_z(z)) * xz_scale;
                     for x in 0..v.size_x {
                         let base_x = f64::from(v.block_x(x)) * xz_scale;
+                        let mut last: Option<(u64, u64, u64, f32)> = None;
                         for y in 0..v.size_y {
                             if !needed(mask, index) {
                                 index += 1;
@@ -122,7 +136,16 @@ impl Program {
                             let ny = f64::from(v.block_y(y)) * y_scale
                                 + f64::from(shift_y_buffer[index]);
                             let nz = base_z + f64::from(shift_z_buffer[index]);
-                            out[index] = noise.get(nx, ny, nz);
+                            let (bx, by, bz) = (nx.to_bits(), ny.to_bits(), nz.to_bits());
+                            let val = match last {
+                                Some((lx, ly, lz, v)) if lx == bx && ly == by && lz == bz => v,
+                                _ => {
+                                    let v = noise.get(nx, ny, nz);
+                                    last = Some((bx, by, bz, v));
+                                    v
+                                }
+                            };
+                            out[index] = val;
                             index += 1;
                         }
                     }
@@ -985,13 +1008,15 @@ impl Program {
                 return;
             }
             // Sample the missing points and add them to the cell.
-            let missing: Vec<bool> = mask
-                .iter()
-                .zip(&cell.computed)
-                .map(|(&m, &c)| m && !c)
-                .collect();
+            let mut missing = ctx.masks.pop().unwrap_or_default();
+            missing.clear();
+            missing.extend(
+                mask.iter()
+                    .zip(&ctx.cells[cell_id as usize].computed)
+                    .map(|(&m, &c)| m && !c),
+            );
             self.volume_masked(ctx, input, out, v, Some(&missing));
-            let cell = ctx.cell(cell_id);
+            let cell = &mut ctx.cells[cell_id as usize];
             for (i, &m) in missing.iter().enumerate() {
                 if m {
                     cell.buffer[i] = out[i];
@@ -999,6 +1024,7 @@ impl Program {
                 }
             }
             out.copy_from_slice(&cell.buffer);
+            ctx.release_mask(missing);
             return;
         }
         self.volume_masked(ctx, input, out, v, Some(mask));
@@ -1198,7 +1224,8 @@ impl Program {
                 return;
             }
             Some(needed) => {
-                let mut corner_mask = vec![false; cells.len()];
+                let mut corner_mask = ctx.acquire_mask();
+                corner_mask.resize(cells.len(), false);
                 for cell_z in 0..count_z {
                     let next_z = (cell_z + 1).min(cells.size_z - 1);
                     for cell_x in 0..count_x {
@@ -1232,6 +1259,7 @@ impl Program {
                 } else {
                     self.volume_masked(ctx, cell.input, &mut corners, &cells, Some(&corner_mask));
                 }
+                ctx.release_mask(corner_mask);
             }
         }
         // Every cell whole and of 4 × 8 × 4 blocks: their own fill, chosen once.
@@ -1291,22 +1319,20 @@ impl Program {
             return;
         };
         let rows = jcast::index(cells.size_y);
-        let mut missing = vec![false; cells.len()];
+        let mut missing = ctx.acquire_mask();
+        missing.resize(cells.len(), false);
         // The box of the missing corners: lowest and highest X, Y and Z.
         let (mut low, mut high) = ([i32::MAX; 3], [i32::MIN; 3]);
         let mut count = 0;
-        {
-            let kept = lock_briefly(&cache.columns);
-            for z in 0..cells.size_z {
-                for x in 0..cells.size_x {
-                    let (block_x, block_z) = (cells.block_x(x), cells.block_z(z));
-                    let column = on_border(block_x, block_z)
-                        .then(|| {
-                            let key = (slot, block_x, block_z, cells.step_y);
-                            kept.as_ref()?.columns.get(&key)
-                        })
-                        .flatten();
-                    let start = cells.index(x, 0, z);
+        for z in 0..cells.size_z {
+            for x in 0..cells.size_x {
+                let (block_x, block_z) = (cells.block_x(x), cells.block_z(z));
+                let start = cells.index(x, 0, z);
+                if on_border(block_x, block_z) {
+                    let key = (slot, block_x, block_z, cells.step_y);
+                    let shard = &cache.shards[super::CornerCache::shard_index(key)];
+                    let kept = lock_briefly(shard);
+                    let column = kept.as_ref().and_then(|s| s.columns.get(&key));
                     for (y, block_y) in (0..rows).zip(0_i32..) {
                         let i = start + y;
                         if needed.is_some_and(|needed| !needed[i]) {
@@ -1327,10 +1353,22 @@ impl Program {
                             high = [high[0].max(x), high[1].max(block_y), high[2].max(z)];
                         }
                     }
+                } else {
+                    for (y, block_y) in (0..rows).zip(0_i32..) {
+                        let i = start + y;
+                        if needed.is_some_and(|needed| !needed[i]) {
+                            continue;
+                        }
+                        missing[i] = true;
+                        count += 1;
+                        low = [low[0].min(x), low[1].min(block_y), low[2].min(z)];
+                        high = [high[0].max(x), high[1].max(block_y), high[2].max(z)];
+                    }
                 }
             }
         }
         if count == 0 {
+            ctx.release_mask(missing);
             return;
         }
         let sub = DensityVolume::with_step(
@@ -1349,7 +1387,8 @@ impl Program {
         if count == sub.len() {
             self.volume(ctx, input, &mut fresh, &sub);
         } else {
-            let mut mask = vec![false; sub.len()];
+            let mut mask = ctx.acquire_mask();
+            mask.resize(sub.len(), false);
             for z in 0..sub.size_z {
                 for x in 0..sub.size_x {
                     for y in 0..sub.size_y {
@@ -1358,8 +1397,8 @@ impl Program {
                 }
             }
             self.volume_masked(ctx, input, &mut fresh, &sub, Some(&mask));
+            ctx.release_mask(mask);
         }
-        let mut kept = lock_briefly(&cache.columns);
         for z in 0..sub.size_z {
             for x in 0..sub.size_x {
                 let (block_x, block_z) = (sub.block_x(x), sub.block_z(z));
@@ -1372,17 +1411,18 @@ impl Program {
                 if !on_border(block_x, block_z) || !(0..sub.size_y).any(|y| missing[at(x, y, z)]) {
                     continue;
                 }
-                let Some(kept) = kept.as_deref_mut() else {
+                let key = (slot, block_x, block_z, sub.step_y);
+                let shard = &cache.shards[super::CornerCache::shard_index(key)];
+                let Some(mut kept) = lock_briefly(shard) else {
                     continue;
                 };
-                let key = (slot, block_x, block_z, sub.step_y);
-                let column = kept.columns.entry(key).or_insert_with(|| {
+                if !kept.columns.contains_key(&key) {
                     kept.order.push_back(key);
-                    CornerColumn {
-                        min_y: sub.min_y,
-                        values: Vec::new(),
-                        known: Vec::new(),
-                    }
+                }
+                let column = kept.columns.entry(key).or_insert_with(|| CornerColumn {
+                    min_y: sub.min_y,
+                    values: Vec::new(),
+                    known: Vec::new(),
                 });
                 if sub.min_y < column.min_y {
                     // Rows below the kept ones: move those up.
@@ -1403,18 +1443,16 @@ impl Program {
                         column.known[first + jcast::index(y)] = true;
                     }
                 }
+                while kept.columns.len() > cache.max_per_shard {
+                    let Some(oldest) = kept.order.pop_front() else {
+                        break;
+                    };
+                    kept.columns.remove(&oldest);
+                }
             }
         }
-        if let Some(kept) = kept.as_deref_mut() {
-            while kept.columns.len() > cache.capacity {
-                let Some(oldest) = kept.order.pop_front() else {
-                    break;
-                };
-                kept.columns.remove(&oldest);
-            }
-        }
-        drop(kept);
         ctx.release(fresh);
+        ctx.release_mask(missing);
     }
 }
 

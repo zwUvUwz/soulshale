@@ -7,7 +7,7 @@
 
 use soulshale_base::jcast;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::math::{floor_div, floor_mod};
@@ -136,9 +136,13 @@ pub struct SamplerContext {
 /// matter, so threads and order change nothing.
 #[derive(Debug)]
 pub struct CornerCache {
-    columns: Mutex<CornerColumns>,
-    /// The most columns kept; the oldest go first.
-    capacity: usize,
+    /// Lock-free metadata for the first (and normally only) program sharing this cache.
+    meta: OnceLock<(u64, Box<[u32]>)>,
+    /// Fallback metadata if a different program ever reuses this cache.
+    meta_fallback: Mutex<(u64, Box<[u32]>)>,
+    pub(crate) shards: Box<[Mutex<CornerShard>]>,
+    /// The most columns kept per shard; the oldest go first.
+    max_per_shard: usize,
 }
 
 /// The most corner columns a [`CornerCache`] keeps by default (about 1 MiB for the overworld):
@@ -150,11 +154,7 @@ pub const CORNER_CACHE_COLUMNS: usize = 4096;
 pub const SHARED_CORNER_NOISES: u16 = 8;
 
 #[derive(Debug, Default)]
-pub(crate) struct CornerColumns {
-    /// The program `slot_of` was made for.
-    program: u64,
-    /// Per instruction: the number (from 1) of its kept corners if it is a shared input.
-    slot_of: Vec<u32>,
+pub(crate) struct CornerShard {
     /// By `(slot, block x, block z, cell height)`.
     columns: FxHashMap<ColumnKey, CornerColumn>,
     /// The keys in the order they came.
@@ -179,24 +179,44 @@ impl Default for CornerCache {
 }
 
 impl CornerCache {
+    /// Shards so concurrent chunk workers rarely collide on border corner lookups.
+    const SHARDS: usize = 32;
+
+    #[inline]
+    fn shard_index(key: ColumnKey) -> usize {
+        let h = u64::from(key.0)
+            .wrapping_mul(0x517C_C1B7_2722_0A95)
+            .wrapping_add(u64::from(key.1.cast_unsigned()).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(u64::from(key.2.cast_unsigned()).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+            .wrapping_add(u64::from(key.3.cast_unsigned()).wrapping_mul(0x1656_67B1_9E37_79F9));
+        ((h >> 59) as usize) & (Self::SHARDS - 1)
+    }
+
     /// A cache of at most `capacity` columns.
     pub fn new(capacity: usize) -> Self {
         Self {
-            columns: Mutex::default(),
-            capacity,
+            meta: OnceLock::new(),
+            meta_fallback: Mutex::new((0, Box::new([]))),
+            shards: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+            max_per_shard: (capacity / Self::SHARDS).max(1),
         }
     }
 
     /// Forgets every column (they are sampled again when needed) and frees the memory.
     pub fn clear(&self) {
-        let mut columns = self.lock();
-        columns.columns = FxHashMap::default();
-        columns.order = VecDeque::new();
+        for shard in &self.shards {
+            let mut columns = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            columns.columns = FxHashMap::default();
+            columns.order = VecDeque::new();
+        }
     }
 
     /// The columns kept.
     pub fn len(&self) -> usize {
-        self.lock().columns.len()
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner).columns.len())
+            .sum()
     }
 
     /// Whether no column is kept.
@@ -204,13 +224,17 @@ impl CornerCache {
         self.len() == 0
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, CornerColumns> {
-        self.columns.lock().unwrap_or_else(PoisonError::into_inner)
+    #[cfg(test)]
+    pub(crate) fn lock_all(&self) -> Vec<std::sync::MutexGuard<'_, CornerShard>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
     }
 
     /// The slot of the corners of `cells` of the interpolation `cell` of `program`, if they
-    /// are kept: a shared input and a lattice stepped by the cell size, and the cache is not
-    /// locked for long.
+    /// are kept: a shared input and a lattice stepped by the cell size, lock-free after the
+    /// first call for a program.
     fn slot(
         &self,
         program: &Program,
@@ -220,18 +244,36 @@ impl CornerCache {
         if (cells.step_x, cells.step_y, cells.step_z) != (cell.size_xz, cell.size_y, cell.size_xz) {
             return None;
         }
-        let mut columns = lock_briefly(&self.columns)?;
-        if columns.program != program.id || columns.slot_of.len() != program.ops.len() {
-            columns.program = program.id;
-            columns.slot_of = program.shared_corner_inputs(SHARED_CORNER_NOISES);
-            columns.columns.clear();
-            columns.order.clear();
+        if let Some((prog_id, slot_of)) = self.meta.get()
+            && *prog_id == program.id
+            && slot_of.len() == program.ops.len()
+        {
+            let slot = slot_of.get(cell.input as usize).copied().unwrap_or(0);
+            return (slot != 0).then_some(slot);
         }
-        let slot = columns
-            .slot_of
-            .get(cell.input as usize)
-            .copied()
-            .unwrap_or(0);
+        if self.meta.get().is_none() {
+            let slot_of: Box<[u32]> = program.shared_corner_inputs(SHARED_CORNER_NOISES).into();
+            let _ = self.meta.set((program.id, slot_of));
+            if let Some((prog_id, slot_of)) = self.meta.get()
+                && *prog_id == program.id
+                && slot_of.len() == program.ops.len()
+            {
+                let slot = slot_of.get(cell.input as usize).copied().unwrap_or(0);
+                return (slot != 0).then_some(slot);
+            }
+        }
+        let mut fallback = lock_briefly(&self.meta_fallback)?;
+        if fallback.0 != program.id || fallback.1.len() != program.ops.len() {
+            fallback.0 = program.id;
+            fallback.1 = program.shared_corner_inputs(SHARED_CORNER_NOISES).into();
+            for shard in &self.shards {
+                if let Some(mut s) = lock_briefly(shard) {
+                    s.columns.clear();
+                    s.order.clear();
+                }
+            }
+        }
+        let slot = fallback.1.get(cell.input as usize).copied().unwrap_or(0);
         (slot != 0).then_some(slot)
     }
 }
