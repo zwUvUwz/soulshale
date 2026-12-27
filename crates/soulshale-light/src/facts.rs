@@ -79,6 +79,12 @@ impl LightFacts {
         (packed >> 4, packed & 15)
     }
 
+    /// Emission level of a state (0 if none or out of range).
+    #[inline]
+    pub(crate) fn emission(&self, state: u16) -> u8 {
+        self.emission.get(usize::from(state)).copied().unwrap_or(0)
+    }
+
     /// Whether a state of `states` emits light.
     #[inline]
     pub(crate) fn any_emits(&self, states: &[u16]) -> bool {
@@ -108,11 +114,17 @@ impl LightFacts {
     /// (`LightEngine.shapeOccludes`); `dir` points from `from` to `to`.
     #[inline]
     pub(crate) fn occludes(&self, from: u16, to: u16, dir: Direction) -> bool {
-        let (a, b) = (self.shape_of(from), self.shape_of(to));
-        if a == 0 && b == 0 {
+        self.occludes_with(self.shape_of(from), to, dir)
+    }
+
+    /// Like [`Self::occludes`] with the caller's pre-fetched `shape_of(from)`.
+    #[inline]
+    pub(crate) fn occludes_with(&self, from_shape: usize, to: u16, dir: Direction) -> bool {
+        let b = self.shape_of(to);
+        if from_shape == 0 && b == 0 {
             return false;
         }
-        let fa = &self.faces[a][dir as usize];
+        let fa = &self.faces[from_shape][dir as usize];
         let fb = &self.faces[b][dir.opposite() as usize];
         fa.iter().zip(fb).all(|(x, y)| x | y == u16::MAX)
     }

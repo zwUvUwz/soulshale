@@ -745,23 +745,31 @@ impl<'a> WorldGenRegion<'a> {
         if !self.ensure_can_write(pos) {
             return false;
         }
-        if self.is_read_only(pos) {
+        let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+        let slot = self.index(cx, cz);
+        if self.is_read_only_slot(slot) {
             // `ImposterProtoChunk.setBlockState` writes nothing; the post-processing mark still
-            // goes to the chunk of its position.
+            // goes to the chunk of its position (a no-op when `post` is in this read-only chunk).
             if update_flags & flags::KNOWN_SHAPE == 0
                 && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
+                && ((post.x >> 4) != cx || (post.z >> 4) != cz)
             {
                 self.mark_post_processing(post);
             }
             return true;
         }
         if self.structure_writes.is_some() {
-            let world = self.block(pos);
+            let chunk = &self.chunks[slot];
+            let world = if chunk.is_outside(pos.y) {
+                void_air()
+            } else {
+                chunk.block_inside(pos.x, pos.y, pos.z)
+            };
             if let Some(writes) = &mut self.structure_writes {
                 writes.blocks.push((pos, state, world, update_flags));
             }
         }
-        let chunk = self.chunk_mut(pos);
+        let chunk = &mut *self.chunks[slot];
         let old = chunk.set_block(pos.x, pos.y, pos.z, state);
         let outside = chunk.is_outside(pos.y);
         if has_block_entity(state) {
@@ -784,7 +792,11 @@ impl<'a> WorldGenRegion<'a> {
         if update_flags & flags::KNOWN_SHAPE == 0
             && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
         {
-            self.mark_post_processing(post);
+            if (post.x >> 4) == cx && (post.z >> 4) == cz {
+                self.chunks[slot].mark_post_processing(post.x, post.y, post.z);
+            } else {
+                self.mark_post_processing(post);
+            }
         }
         if let Some(journal) = &mut self.journal {
             journal.push(Write {

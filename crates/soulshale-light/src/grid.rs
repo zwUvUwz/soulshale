@@ -106,9 +106,26 @@ impl Levels {
 pub(crate) struct GridBuffers {
     sky: Levels,
     block: Levels,
+    store: Vec<[bool; 2]>,
+    filled: Vec<[bool; 2]>,
     lows: Vec<u16>,
+    low_range: Vec<[u16; 2]>,
+    sides: Vec<u8>,
+    /// Unpacked section scratch buffer, allocated lazily only for paletted chunks.
+    states: Option<Box<[u16; CELLS]>>,
     sky_queue: [Vec<u32>; 16],
     block_queue: [Vec<u32>; 16],
+}
+
+/// Returns the reusable `CELLS`-element section buffer, allocating it on the heap once if absent.
+#[inline]
+fn states_buf(states: &mut Option<Box<[u16; CELLS]>>) -> &mut [u16; CELLS] {
+    states.get_or_insert_with(|| {
+        vec![0u16; CELLS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("states buffer has CELLS length")
+    })
 }
 
 /// Light of a square of `size` × `size` chunk columns.
@@ -128,11 +145,11 @@ pub(crate) struct Grid<'a> {
     bottom: usize,
     /// Per chunk: whether it keeps light below and above the world ([`border_storage`]).
     pub(crate) store: Vec<[bool; 2]>,
+    /// Per chunk: which neighbours are in the grid ([`chunk_sides`]).
+    sides: Vec<u8>,
     /// Sections of the world.
     sections: usize,
     chunks: &'a [Option<&'a Chunk>],
-    /// Per section of the grid (`chunk * stride + layer`): its blocks.
-    blocks: Vec<Blocks<'a>>,
     facts: &'static LightFacts,
     /// Per column of the grid (`chunk * 256 + x + z * 16`): its lowest sky light source in
     /// grid cells (`height`: none).
@@ -171,7 +188,8 @@ impl<'a> Grid<'a> {
             .flatten()
             .filter_map(|c| highest_filled_section(c))
             .max();
-        let store = border_storage(chunks, size);
+        let mut store = std::mem::take(&mut buffers.store);
+        border_storage(chunks, size, &mut buffers.filled, &mut store);
         let bottom = if chunks
             .iter()
             .zip(&store)
@@ -185,26 +203,18 @@ impl<'a> Grid<'a> {
         let layers = height / 16;
         let stride = layers.max(1).next_power_of_two();
         let width = size * 16;
-        let below = bottom / 16;
-        let mut blocks = Vec::with_capacity(chunks.len() * stride);
-        for (chunk, store) in chunks.iter().zip(&store) {
-            blocks.extend((0..stride).map(|layer| {
-                let Some(chunk) = chunk.filter(|_| layer < layers) else {
-                    return Blocks::None;
-                };
-                let border = |kept: bool| if kept { Blocks::Air } else { Blocks::None };
-                match layer.checked_sub(below) {
-                    None => border(store[0]),
-                    Some(section) if section >= chunk.section_count() => border(store[1]),
-                    Some(section) => Blocks::Section(chunk.section_blocks(section)),
-                }
-            }));
-        }
-        buffers.sky.reset(blocks.len());
-        buffers.block.reset(blocks.len());
+        let total_sections = chunks.len() * stride;
+        let mut sides = std::mem::take(&mut buffers.sides);
+        sides.clear();
+        sides.extend((0..chunks.len()).map(|chunk| chunk_sides(chunk, size)));
+        buffers.sky.reset(total_sections);
+        buffers.block.reset(total_sections);
         let mut lows = std::mem::take(&mut buffers.lows);
         lows.clear();
         lows.resize(chunks.len() * 256, height as u16);
+        let mut low_range = std::mem::take(&mut buffers.low_range);
+        low_range.clear();
+        low_range.resize(chunks.len(), [height as u16; 2]);
         Grid {
             size,
             width,
@@ -214,12 +224,12 @@ impl<'a> Grid<'a> {
             shift: stride.trailing_zeros(),
             bottom,
             store,
+            sides,
             sections,
             chunks,
-            blocks,
             facts: LightFacts::get(),
             lows,
-            low_range: vec![[height as u16; 2]; chunks.len()],
+            low_range,
             sky: std::mem::take(&mut buffers.sky),
             block: std::mem::take(&mut buffers.block),
             sky_queue: std::mem::take(&mut buffers.sky_queue),
@@ -233,20 +243,13 @@ impl<'a> Grid<'a> {
         let mut spare = self.spare;
         spare.sky = self.sky;
         spare.block = self.block;
+        spare.store = self.store;
         spare.lows = self.lows;
+        spare.low_range = self.low_range;
+        spare.sides = self.sides;
         spare.sky_queue = self.sky_queue;
         spare.block_queue = self.block_queue;
         spare
-    }
-
-    /// The cell at grid coordinates.
-    #[inline]
-    fn cell(&self, x: usize, y: usize, z: usize) -> u32 {
-        let chunk = (z >> 4) * self.size + (x >> 4);
-        pack(
-            (chunk << self.shift) + (y >> 4),
-            ((y & 15) << 8) | ((z & 15) << 4) | (x & 15),
-        )
     }
 
     /// The column at grid coordinates in [`Self::lows`].
@@ -314,14 +317,27 @@ impl<'a> Grid<'a> {
         levels.used
     }
 
-    /// Block state of a cell; `None` where light stops (see [`Blocks`]).
+    /// The block source of grid section `section`.
     #[inline]
-    fn state(&self, section: usize, local: usize) -> Option<u16> {
-        self.blocks[section].state(local)
+    fn block_section(&self, section: usize) -> Blocks<'a> {
+        let layer = section & (self.stride - 1);
+        if layer >= self.layers {
+            return Blocks::None;
+        }
+        let chunk_idx = section >> self.shift;
+        let Some(chunk) = self.chunks[chunk_idx] else {
+            return Blocks::None;
+        };
+        let border = |kept: bool| if kept { Blocks::Air } else { Blocks::None };
+        match layer.checked_sub(self.bottom / 16) {
+            None => border(self.store[chunk_idx][0]),
+            Some(section) if section >= chunk.section_count() => border(self.store[chunk_idx][1]),
+            Some(section) => Blocks::Section(chunk.section_blocks(section)),
+        }
     }
 
     /// The cell next to a cell in direction `dir`, if it is in the grid; `sides` tells which
-    /// neighbours of the cell's chunk are in the grid ([`Self::sides`]).
+    /// neighbours of the cell's chunk are in the grid ([`chunk_sides`]).
     #[inline]
     fn step(
         &self,
@@ -349,25 +365,6 @@ impl<'a> Grid<'a> {
         }
     }
 
-    /// Which neighbours of chunk `chunk` are in the grid.
-    fn sides(&self, chunk: usize) -> u8 {
-        let (x, z) = (chunk % self.size, chunk / self.size);
-        let mut sides = 0;
-        if z > 0 {
-            sides |= NORTH;
-        }
-        if z + 1 < self.size {
-            sides |= SOUTH;
-        }
-        if x > 0 {
-            sides |= WEST;
-        }
-        if x + 1 < self.size {
-            sides |= EAST;
-        }
-        sides
-    }
-
     /// `ChunkSkyLightSources.findLowestSourceY` of every column of `chunk` (`x + z * 16`), in
     /// cells above the bottom of the world: cells at and above it are sky sources. 0 means the
     /// whole column.
@@ -375,7 +372,12 @@ impl<'a> Grid<'a> {
     /// Every column whose value `known` does not hold ([`UNKNOWN`]) is walked down from the
     /// highest non-air section until sky light cannot pass from one block into the next,
     /// section by section over all those columns at once.
-    fn lowest_sources(&self, chunk: &Chunk, known: &[u16; 256]) -> [usize; 256] {
+    fn lowest_sources(
+        &self,
+        chunk: &Chunk,
+        known: &[u16; 256],
+        states: &mut Option<Box<[u16; CELLS]>>,
+    ) -> [usize; 256] {
         let mut lowest = [0; 256];
         let mut open = [0u8; 256];
         let mut count = 0;
@@ -398,7 +400,6 @@ impl<'a> Grid<'a> {
         let mut top_state = [air; 256];
         let mut top_y = [(top + 1) * 16; 256];
         let facts = self.facts;
-        let mut blocks = [air; CELLS];
         for index in (0..=top).rev() {
             if count == 0 {
                 break;
@@ -437,11 +438,12 @@ impl<'a> Grid<'a> {
             let dense = chunk
                 .dense_blocks()
                 .map(|dense| dense.section_states(index));
-            let (states, column_shift, y_shift) = if let Some(states) = dense {
-                (states, 4, 0)
+            let (section_states, column_shift, y_shift) = if let Some(dense_states) = dense {
+                (dense_states.as_slice(), 4, 0)
             } else {
-                section.copy_to(&mut blocks);
-                (&blocks, 0, 8)
+                let buf = states_buf(states);
+                section.copy_to(buf);
+                (buf.as_slice(), 0, 8)
             };
             'columns: for n in 0..count {
                 let column = usize::from(open[n]);
@@ -450,9 +452,9 @@ impl<'a> Grid<'a> {
                 // air is skipped at once.
                 let mut start = 15;
                 if above == air
-                    && let Some(states) = dense
+                    && let Some(dense_states) = dense
                 {
-                    let cells = &states[column << 4..][..16];
+                    let cells = &dense_states[column << 4..][..16];
                     if cells.iter().fold(air, |any, &state| any | state) == air {
                         top_y[column] = index * 16;
                         open[kept] = open[n];
@@ -463,7 +465,7 @@ impl<'a> Grid<'a> {
                 }
                 for local in (0..=start).rev() {
                     // Air into air always passes.
-                    let below = states[(column << column_shift) | (local << y_shift)];
+                    let below = section_states[(column << column_shift) | (local << y_shift)];
                     if (above | below) != air && facts.edge_occluded(above, below) {
                         lowest[column] = if local == 15 {
                             top_y[column]
@@ -487,21 +489,26 @@ impl<'a> Grid<'a> {
 
     /// [`Self::lowest_sources`] of a chunk, kept with the chunk ([`Chunk::sky_sources`]) as
     /// `kept` says.
-    fn kept_lowest_sources(&self, chunk: &Chunk, kept: Kept) -> [usize; 256] {
+    fn kept_lowest_sources(
+        &self,
+        chunk: &Chunk,
+        kept: Kept,
+        states: &mut Option<Box<[u16; CELLS]>>,
+    ) -> [usize; 256] {
         let values = match kept {
             Kept::Fresh => None,
             Kept::Use => chunk.sky_sources().get(),
             Kept::Keep => Some(chunk.sky_sources().get_or_init()),
         };
         let Some(values) = values else {
-            return self.lowest_sources(chunk, &[UNKNOWN; 256]);
+            return self.lowest_sources(chunk, &[UNKNOWN; 256], states);
         };
         let known = values.each_ref().map(|value| value.load(Ordering::Relaxed));
         if !known.contains(&UNKNOWN) {
             return known.map(usize::from);
         }
         // Only the columns a block change made unknown are walked again.
-        let sources = self.lowest_sources(chunk, &known);
+        let sources = self.lowest_sources(chunk, &known, states);
         for ((value, &source), &was) in values.iter().zip(&sources).zip(&known) {
             if was == UNKNOWN {
                 // At most the cells of the world plus one section: below `UNKNOWN`.
@@ -525,9 +532,10 @@ impl<'a> Grid<'a> {
             return;
         }
         let width = self.width;
+        let mut states = std::mem::take(&mut self.spare.states);
         for (i, chunk) in self.chunks.iter().enumerate() {
             let Some(chunk) = chunk else { continue };
-            let sources = self.kept_lowest_sources(chunk, kept(i));
+            let sources = self.kept_lowest_sources(chunk, kept(i), &mut states);
             // In grid cells; a column open to the bottom also has sources below the world where
             // the chunk keeps light there.
             let below = if self.store[i][0] { 0 } else { self.bottom };
@@ -548,32 +556,50 @@ impl<'a> Grid<'a> {
             }
             self.low_range[i] = range;
         }
+        self.spare.states = states;
         let mut queue = std::mem::take(&mut self.sky_queue);
-        for z in 0..width {
-            for x in 0..width {
-                if !seed((z >> 4) * self.size + (x >> 4)) {
-                    continue;
-                }
-                let low = usize::from(self.lows[self.column_at(x, z)]);
-                // A missing neighbour column counts as having sources everywhere
-                // below the world (no sideways propagation into it).
-                let side = |dx: isize, dz: isize| {
-                    let nx = x.checked_add_signed(dx).filter(|&v| v < width);
-                    let nz = z.checked_add_signed(dz).filter(|&v| v < width);
-                    match (nx, nz) {
-                        (Some(nx), Some(nz))
-                            if self.chunks[(nz >> 4) * self.size + (nx >> 4)].is_some() =>
-                        {
-                            usize::from(self.lows[self.column_at(nx, nz)])
-                        }
-                        _ => 0,
+        for chunk_idx in 0..self.chunks.len() {
+            if self.chunks[chunk_idx].is_none() || !seed(chunk_idx) {
+                continue;
+            }
+            let cx = (chunk_idx % self.size) * 16;
+            let cz = (chunk_idx / self.size) * 16;
+            let base = chunk_idx << 8;
+            let section_base = chunk_idx << self.shift;
+            for lz in 0..16 {
+                let z = cz + lz;
+                let z_edge = lz == 0 || lz == 15;
+                for lx in 0..16 {
+                    let x = cx + lx;
+                    let col = (lz << 4) | lx;
+                    let low = usize::from(self.lows[base | col]);
+                    let neighbour_low = if !z_edge && lx > 0 && lx < 15 {
+                        usize::from(self.lows[base | (col - 1)])
+                            .max(usize::from(self.lows[base | (col + 1)]))
+                            .max(usize::from(self.lows[base | (col - 16)]))
+                            .max(usize::from(self.lows[base | (col + 16)]))
+                    } else {
+                        // A missing neighbour column counts as having sources everywhere
+                        // below the world (no sideways propagation into it).
+                        let side = |dx: isize, dz: isize| {
+                            let nx = x.checked_add_signed(dx).filter(|&v| v < width);
+                            let nz = z.checked_add_signed(dz).filter(|&v| v < width);
+                            match (nx, nz) {
+                                (Some(nx), Some(nz))
+                                    if self.chunks[(nz >> 4) * self.size + (nx >> 4)].is_some() =>
+                                {
+                                    usize::from(self.lows[self.column_at(nx, nz)])
+                                }
+                                _ => 0,
+                            }
+                        };
+                        side(-1, 0).max(side(1, 0)).max(side(0, -1)).max(side(0, 1))
+                    };
+                    // Queued: the lowest source and those a neighbour column has none beside,
+                    // bottom up.
+                    for y in low..self.height.min(neighbour_low.max(low + 1)) {
+                        queue[15].push(pack(section_base + (y >> 4), ((y & 15) << 8) | col));
                     }
-                };
-                let neighbour_low = side(-1, 0).max(side(1, 0)).max(side(0, -1)).max(side(0, 1));
-                // Queued: the lowest source and those a neighbour column has none beside, bottom
-                // up.
-                for y in low..self.height.min(neighbour_low.max(low + 1)) {
-                    queue[15].push(self.cell(x, y, z));
                 }
             }
         }
@@ -584,9 +610,8 @@ impl<'a> Grid<'a> {
     pub(crate) fn seed_block_sources(&mut self, seed: impl Fn(usize) -> bool) {
         let mut levels = std::mem::take(&mut self.block);
         let mut queue = std::mem::take(&mut self.block_queue);
+        let mut states = std::mem::take(&mut self.spare.states);
         let below = self.bottom / 16;
-        // Entry `(y << 8) | (z << 4) | x`, the order of the cells in a light layer.
-        let mut states = [0u16; CELLS];
         for i in 0..self.chunks.len() {
             let Some(chunk) = self.chunks[i] else {
                 continue;
@@ -597,24 +622,42 @@ impl<'a> Grid<'a> {
             for index in 0..chunk.section_count() {
                 let section = chunk.section_blocks(index);
                 if section.is_empty()
-                    || !section.may_contain(|state| LightFacts::light(state).0 > 0)
+                    || !section.may_contain(|state| self.facts.emission(state) > 0)
                 {
                     continue;
                 }
                 let grid_section = (i << self.shift) + below + index;
                 // Most sections emit nothing: one pass without branches finds out (over the
                 // dense array of a chunk being generated, without unpacking it).
-                if let Some(dense) = chunk.dense_blocks()
-                    && !self.facts.any_emits(dense.section_states(index))
-                {
+                if let Some(dense) = chunk.dense_blocks() {
+                    let dense_states = dense.section_states(index);
+                    if !self.facts.any_emits(dense_states) {
+                        continue;
+                    }
+                    for (idx, &state) in dense_states.iter().enumerate() {
+                        let emission = self.facts.emission(state);
+                        if emission == 0 {
+                            continue;
+                        }
+                        let local = ((idx & 15) << 8) | (idx >> 4);
+                        let array = self.array(&mut levels, false, grid_section);
+                        if array[local] < emission {
+                            array[local] = emission;
+                            // Level 1 goes nowhere.
+                            if emission > 1 {
+                                queue[usize::from(emission)].push(pack(grid_section, local));
+                            }
+                        }
+                    }
                     continue;
                 }
-                section.copy_to(&mut states);
-                if chunk.dense_blocks().is_none() && !self.facts.any_emits(&states) {
+                let buf = states_buf(&mut states);
+                section.copy_to(buf);
+                if !self.facts.any_emits(buf) {
                     continue;
                 }
-                for (local, &state) in states.iter().enumerate() {
-                    let emission = LightFacts::light(state).0;
+                for (local, &state) in buf.iter().enumerate() {
+                    let emission = self.facts.emission(state);
                     if emission == 0 {
                         continue;
                     }
@@ -629,6 +672,7 @@ impl<'a> Grid<'a> {
                 }
             }
         }
+        self.spare.states = states;
         self.block = levels;
         self.block_queue = queue;
     }
@@ -656,17 +700,19 @@ impl<'a> Grid<'a> {
     fn propagate(&self, light: &mut Levels, queue: &mut [Vec<u32>; 16], sky: bool) {
         // The bottom row of the world is the first row of grid layer 1.
         let fill_below = sky && self.bottom > 0;
-        let sides: Vec<u8> = (0..self.chunks.len()).map(|i| self.sides(i)).collect();
+        let sides = &self.sides;
         for level in (2..=15u8).rev() {
             while let Some(cell) = queue[usize::from(level)].pop() {
                 let (section, local) = ((cell >> LOCAL_BITS) as usize, cell as usize & (CELLS - 1));
                 if self.level(light, sky, section, local) != level {
                     continue;
                 }
-                let Some(from) = self.state(section, local) else {
+                let from_blocks = self.block_section(section);
+                let Some(from) = from_blocks.state(local) else {
                     continue;
                 };
-                if self.spread_inside(light, queue, section, local, from, level) {
+                let from_shape = self.facts.shape_of(from);
+                if self.spread_inside(light, queue, section, local, from_blocks, from_shape, level) {
                     continue;
                 }
                 let chunk = section >> self.shift;
@@ -680,11 +726,16 @@ impl<'a> Grid<'a> {
                     if level - 1 <= current {
                         continue;
                     }
-                    let Some(to) = self.state(to_section, to_local) else {
+                    let to_blocks = if to_section == section {
+                        from_blocks
+                    } else {
+                        self.block_section(to_section)
+                    };
+                    let Some(to) = to_blocks.state(to_local) else {
                         continue;
                     };
                     let new = level.saturating_sub(LightFacts::opacity(to));
-                    if new <= current || self.facts.occludes(from, to, dir) {
+                    if new <= current || self.facts.occludes_with(from_shape, to, dir) {
                         continue;
                     }
                     self.array(light, sky, to_section)[to_local] = new;
@@ -707,22 +758,27 @@ impl<'a> Grid<'a> {
     /// Spreads `level` from a cell whose neighbours all lie in its own section and which has
     /// levels of its own, as [`Self::propagate`] does; false (nothing done) for other cells.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn spread_inside(
         &self,
         light: &mut Levels,
         queue: &mut [Vec<u32>; 16],
         section: usize,
         local: usize,
-        from: u16,
+        blocks: Blocks<'a>,
+        from_shape: usize,
         level: u8,
     ) -> bool {
-        let inner = |v: usize| (1..15).contains(&v);
         let slot = light.slot[section] as usize;
-        if slot == 0 || !inner(local & 15) || !inner((local >> 4) & 15) || !inner(local >> 8) {
+        if slot == 0 {
             return false;
         }
-        let blocks = self.blocks[section];
+        let inner = |v: usize| (1..15).contains(&v);
+        if !inner(local & 15) || !inner((local >> 4) & 15) || !inner(local >> 8) {
+            return false;
+        }
         let array = &mut light.arrays[slot - 1];
+        let base = (section << LOCAL_BITS) as u32;
         for (dir, offset) in STEPS {
             let to_local = local.wrapping_add_signed(offset) & (CELLS - 1);
             let current = array[to_local];
@@ -733,12 +789,12 @@ impl<'a> Grid<'a> {
                 continue;
             };
             let new = level.saturating_sub(LightFacts::opacity(to));
-            if new <= current || self.facts.occludes(from, to, dir) {
+            if new <= current || self.facts.occludes_with(from_shape, to, dir) {
                 continue;
             }
             array[to_local] = new;
             if new > 1 {
-                queue[usize::from(new)].push(pack(section, to_local));
+                queue[usize::from(new)].push(base | to_local as u32);
             }
         }
         true
@@ -816,9 +872,17 @@ impl<'a> Grid<'a> {
         if usize::from(min) >= y0 + 16 {
             return LightNibbles::Uniform(0);
         }
-        let mut levels = [0; CELLS];
-        sources(self.chunk_lows(chunk), y0, &mut levels);
-        nibbles(&levels)
+        // `min < y0 + 16` guarantees a 15 on row 15 and `max > y0` guarantees a 0 on row 0,
+        // so the layer is always non-uniform and can be nibble-packed directly.
+        let mut bytes = [0u8; NIBBLE_BYTES];
+        let lows = self.chunk_lows(chunk);
+        for (y, row) in bytes.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            let y = (y0 + y) as u16;
+            for (byte, &[l0, l1]) in row.iter_mut().zip(lows.as_chunks::<2>().0) {
+                *byte = (if y >= l0 { 0x0F } else { 0 }) | (if y >= l1 { 0xF0 } else { 0 });
+            }
+        }
+        LightNibbles::Data(Arc::new(bytes))
     }
 }
 
@@ -862,45 +926,63 @@ impl std::fmt::Debug for Grid<'_> {
     }
 }
 
+/// Which neighbours of chunk `chunk` are in the `size` × `size` grid.
+fn chunk_sides(chunk: usize, size: usize) -> u8 {
+    let (x, z) = (chunk % size, chunk / size);
+    let mut sides = 0;
+    if z > 0 {
+        sides |= NORTH;
+    }
+    if z + 1 < size {
+        sides |= SOUTH;
+    }
+    if x > 0 {
+        sides |= WEST;
+    }
+    if x + 1 < size {
+        sides |= EAST;
+    }
+    sides
+}
+
 /// Per chunk of a square of `size` chunks: whether it keeps light in its layers below and above
 /// the world, a bottom (top) section with blocks in its 3 × 3 chunk area (Vanilla keeps light
 /// data for sections within one section of a non-empty one). Missing chunks count as empty;
 /// chunks outside the square as filled, so light can pass the border layers of the square's
 /// outer chunks (each chunk drops the layers it does not keep when it is lit itself).
-fn border_storage(chunks: &[Option<&Chunk>], size: usize) -> Vec<[bool; 2]> {
-    let filled: Vec<[bool; 2]> = chunks
-        .iter()
-        .map(|chunk| {
-            chunk.map_or([false; 2], |c| {
-                let count = c.section_count();
-                [
-                    count > 0 && !c.section_blocks(0).is_empty(),
-                    count > 0 && !c.section_blocks(count - 1).is_empty(),
-                ]
-            })
+fn border_storage(
+    chunks: &[Option<&Chunk>],
+    size: usize,
+    filled: &mut Vec<[bool; 2]>,
+    store: &mut Vec<[bool; 2]>,
+) {
+    filled.clear();
+    filled.extend(chunks.iter().map(|chunk| {
+        chunk.map_or([false; 2], |c| {
+            let count = c.section_count();
+            [
+                count > 0 && !c.section_blocks(0).is_empty(),
+                count > 0 && !c.section_blocks(count - 1).is_empty(),
+            ]
         })
-        .collect();
-    (0..chunks.len())
-        .map(|i| {
-            let (x, z) = ((i % size).cast_signed(), (i / size).cast_signed());
-            let mut store = [false; 2];
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    let (nx, nz) = (x + dx, z + dz);
-                    if (0..size.cast_signed()).contains(&nx)
-                        && (0..size.cast_signed()).contains(&nz)
-                    {
-                        let f = filled[nz.cast_unsigned() * size + nx.cast_unsigned()];
-                        store[0] |= f[0];
-                        store[1] |= f[1];
-                    } else {
-                        store = [true; 2];
-                    }
-                }
+    }));
+    store.clear();
+    store.extend((0..chunks.len()).map(|i| {
+        let (x, z) = (i % size, i / size);
+        if x == 0 || z == 0 || x + 1 == size || z + 1 == size {
+            return [true; 2];
+        }
+        let mut cell = [false; 2];
+        for nz in z - 1..=z + 1 {
+            let row = nz * size;
+            for nx in x - 1..=x + 1 {
+                let f = filled[row + nx];
+                cell[0] |= f[0];
+                cell[1] |= f[1];
             }
-            store
-        })
-        .collect()
+        }
+        cell
+    }));
 }
 
 /// Whether light can get from the bottom row of the world into the layer below it: a cell

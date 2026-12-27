@@ -301,8 +301,9 @@ impl OreFeature {
                 let Some(slot) = chunk.2 else {
                     continue;
                 };
+                let read_only = level.is_read_only_slot(slot);
                 if let Some(table) = plain
-                    && !level.is_read_only_slot(slot)
+                    && !read_only
                 {
                     placed += self.config.replace_plain(
                         level.chunk_at_mut(slot),
@@ -312,15 +313,24 @@ impl OreFeature {
                     );
                     continue;
                 }
+                let (cx, cz) = (chunk.0, chunk.1);
+                let interior = matches!(x & 15, 1..=14) && matches!(z & 15, 1..=14);
                 for y in y_min..=y_max {
                     let section = ((y >> 4) - min_section) as usize;
                     // The targets against the section's block; the first matching
                     // replacement goes straight into the section.
                     let pos = BlockPos::new(x, y, z);
-                    let state = level.chunk_at(slot).section_block(section, x, y, z);
                     let shared = &**level;
+                    let this_chunk = shared.chunk_at(slot);
+                    let state = this_chunk.section_block(section, x, y, z);
                     // `BulkSectionAccess.getBlockState`: air outside the build height.
-                    let block_getter = |p: BlockPos| shared.chunk(p).block(p.x, p.y, p.z);
+                    let block_getter = |p: BlockPos| {
+                        if interior || ((p.x >> 4) == cx && (p.z >> 4) == cz) {
+                            this_chunk.block(p.x, p.y, p.z)
+                        } else {
+                            shared.chunk(p).block(p.x, p.y, p.z)
+                        }
+                    };
                     let target = self.config.target_for(state, block_getter, *random, pos);
                     if let Some(replacement) = target.map(|target| target.state) {
                         if reported {
@@ -334,7 +344,7 @@ impl OreFeature {
                                 replacement,
                             );
                             // `getSection` of a read-only chunk is its own: the ore lands in it.
-                            if level.is_read_only_slot(slot) {
+                            if read_only {
                                 level.note_read_only_write(pos, replacement);
                             }
                         }
@@ -380,13 +390,42 @@ fn prune_contained(data: &mut [[f64; 4]], step_dist: f64, max_radius: f64) {
     }
 }
 
+#[derive(Default)]
+struct OreScratch {
+    min_y: Vec<i32>,
+    max_y: Vec<i32>,
+}
+
+thread_local! {
+    static ORE_SCRATCH: std::cell::RefCell<OreScratch> =
+        const { std::cell::RefCell::new(OreScratch { min_y: Vec::new(), max_y: Vec::new() }) };
+}
+
 /// The Y range of ore per grid column (`columnMinY`/`columnMaxY`, `i32::MAX`/`MIN` where no
-/// sphere reaches) and the grid ranges the spheres touch.
+/// sphere reaches) and the grid ranges the spheres touch. Reuses thread-local buffers so veins
+/// allocate nothing after warmup and only initialize the `size_xz²` active cells.
 struct OreColumns {
     min_y: Vec<i32>,
     max_y: Vec<i32>,
     touched_x: std::ops::RangeInclusive<i32>,
     touched_z: std::ops::RangeInclusive<i32>,
+}
+
+impl Drop for OreColumns {
+    fn drop(&mut self) {
+        let min_y = std::mem::take(&mut self.min_y);
+        let max_y = std::mem::take(&mut self.max_y);
+        // Ignore errors during thread teardown.
+        let _ = ORE_SCRATCH.try_with(|s| {
+            let mut scratch = s.borrow_mut();
+            if min_y.capacity() > scratch.min_y.capacity() {
+                scratch.min_y = min_y;
+            }
+            if max_y.capacity() > scratch.max_y.capacity() {
+                scratch.max_y = max_y;
+            }
+        });
+    }
 }
 
 impl OreColumns {
@@ -396,7 +435,17 @@ impl OreColumns {
     )]
     fn new(data: &[[f64; 4]], start: (i32, i32), size_xz: i32, build: (i32, i32)) -> Self {
         let cells = (size_xz.max(0) * size_xz.max(0)) as usize;
-        let (mut min_y, mut max_y) = (vec![i32::MAX; cells], vec![i32::MIN; cells]);
+        let (mut min_y, mut max_y) = ORE_SCRATCH.with(|s| {
+            let mut scratch = s.borrow_mut();
+            (
+                std::mem::take(&mut scratch.min_y),
+                std::mem::take(&mut scratch.max_y),
+            )
+        });
+        min_y.clear();
+        min_y.resize(cells, i32::MAX);
+        max_y.clear();
+        max_y.resize(cells, i32::MIN);
         let grid_max = (start.0 + size_xz - 1, start.1 + size_xz - 1);
         let (mut touched_min_x, mut touched_max_x) = (size_xz, -1);
         let (mut touched_min_z, mut touched_max_z) = (size_xz, -1);

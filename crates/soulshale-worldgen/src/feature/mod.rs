@@ -624,6 +624,46 @@ pub fn place_placed(
     place_filtered(ctx, id, origin, top_feature, &mut || true)
 }
 
+#[derive(Default)]
+struct PlacementScratch {
+    stack: Vec<(BlockPos, usize)>,
+    modified: Vec<BlockPos>,
+}
+
+thread_local! {
+    static PLACEMENT_SCRATCH: std::cell::RefCell<Vec<PlacementScratch>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PlacementScratchGuard(PlacementScratch);
+
+impl PlacementScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut s = PLACEMENT_SCRATCH
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        s.stack.clear();
+        s.modified.clear();
+        Self(s)
+    }
+}
+
+impl Drop for PlacementScratchGuard {
+    fn drop(&mut self) {
+        self.0.stack.clear();
+        self.0.modified.clear();
+        let scratch = std::mem::take(&mut self.0);
+        // Ignore errors during thread teardown.
+        let _ = PLACEMENT_SCRATCH.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 16 {
+                pool.push(scratch);
+            }
+        });
+    }
+}
+
 /// [`place_placed`], placing the feature only at the resulting positions `keep` accepts (asked
 /// once per position, in order).
 fn place_filtered(
@@ -640,8 +680,10 @@ fn place_filtered(
         return keep() && feature.place(ctx, origin);
     }
     let mut placed_any = false;
-    let mut stack: Vec<(BlockPos, usize)> = vec![(origin, 0)];
-    let mut modified = Vec::new();
+    let mut scratch = PlacementScratchGuard::take();
+    let stack = &mut scratch.0.stack;
+    let modified = &mut scratch.0.modified;
+    stack.push((origin, 0));
     while let Some((pos, index)) = stack.pop() {
         modified.clear();
         {
@@ -650,13 +692,13 @@ fn place_filtered(
                 env,
                 top_feature,
             };
-            placed.placement[index].modify(&placement_ctx, ctx.random, pos, &mut modified);
+            placed.placement[index].modify(&placement_ctx, ctx.random, pos, modified);
         }
         let next = index + 1;
         if next < placed.placement.len() {
             stack.extend(modified.iter().rev().map(|&p| (p, next)));
         } else {
-            for &p in &modified {
+            for &p in modified.iter() {
                 if keep() {
                     placed_any |= feature.place(ctx, p);
                 }
@@ -709,6 +751,16 @@ pub struct FeatureSet {
     pub step_index: Vec<FxHashMap<PlacedFeatureId, i32>>,
     /// The biome source's possible biomes (`possibleBiomes()`), as a lookup.
     pub possible_biomes: FxHashSet<BiomeId>,
+    /// Dense slot in `0..possible_count` per `BiomeId` (`u32::MAX` if not in `possible_biomes`).
+    possible_biome_slot: Box<[u32]>,
+    /// Number of distinct biomes in `possible_biomes`.
+    possible_count: usize,
+    /// Prefix sum of `u64` words per step in `biome_feature_bits` (length `steps.len() + 1`).
+    step_offsets: Box<[usize]>,
+    /// Total `u64` words across all steps for one biome.
+    total_step_words: usize,
+    /// Flat bitset of placed feature indices per `(possible_biome_slot, word)` across all steps.
+    biome_feature_bits: Box<[u64]>,
     /// `generation.feature-seed`: the seed the features are placed with instead of the world
     /// seed; 0 is the world seed (Vanilla).
     pub feature_seed: std::sync::atomic::AtomicI64,
@@ -891,7 +943,7 @@ impl FeatureSet {
             .map(|&b| env.parsed.biome_steps[usize::from(b)].as_slice())
             .collect();
         let steps = sorter::build_features_per_step(&sources)?;
-        let step_index = steps
+        let step_index: Vec<FxHashMap<PlacedFeatureId, i32>> = steps
             .iter()
             .map(|features| {
                 features
@@ -901,11 +953,53 @@ impl FeatureSet {
                     .collect()
             })
             .collect();
+        let mut possible_biome_slot = vec![u32::MAX; env.parsed.biome_steps.len()];
+        let mut possible_count = 0usize;
+        for &b in possible_biomes {
+            let bi = usize::from(b);
+            if possible_biome_slot[bi] == u32::MAX {
+                possible_biome_slot[bi] = u32::try_from(possible_count)
+                    .map_err(|_| Error::new("too many possible biomes"))?;
+                possible_count += 1;
+            }
+        }
+        let mut step_offsets = Vec::with_capacity(steps.len() + 1);
+        let mut total_step_words = 0usize;
+        for features in &steps {
+            step_offsets.push(total_step_words);
+            total_step_words += features.len().div_ceil(64);
+        }
+        step_offsets.push(total_step_words);
+        let mut biome_feature_bits = vec![0u64; possible_count * total_step_words];
+        if total_step_words > 0 {
+            for (bi, &slot) in possible_biome_slot.iter().enumerate() {
+                if slot == u32::MAX {
+                    continue;
+                }
+                let start = slot as usize * total_step_words;
+                let row = &mut biome_feature_bits[start..start + total_step_words];
+                for (step, list) in env.parsed.biome_steps[bi].iter().enumerate() {
+                    let Some(index_map) = step_index.get(step) else {
+                        continue;
+                    };
+                    let base = step_offsets[step];
+                    for feature in list {
+                        let idx = index_map[feature].cast_unsigned() as usize;
+                        row[base + (idx >> 6)] |= 1u64 << (idx & 63);
+                    }
+                }
+            }
+        }
         Ok(Self {
             env,
             steps,
             step_index,
             possible_biomes: possible_biomes.iter().copied().collect(),
+            possible_biome_slot: possible_biome_slot.into_boxed_slice(),
+            possible_count,
+            step_offsets: step_offsets.into_boxed_slice(),
+            total_step_words,
+            biome_feature_bits: biome_feature_bits.into_boxed_slice(),
             feature_seed: std::sync::atomic::AtomicI64::new(0),
             scales: FxHashMap::default(),
             factors: None,
@@ -1007,36 +1101,71 @@ impl FeatureSet {
 
         // `collectBiomesInPalette` of the 3×3 chunks: the palettes of their per-block biome
         // sections; a chunk without them (its generation state came from storage) gives its
-        // noise biomes instead.
-        let mut possible: Vec<BiomeId> = Vec::new();
-        let mut add = |biome: BiomeId| {
-            if self.possible_biomes.contains(&biome) && !possible.contains(&biome) {
-                possible.push(biome);
-            }
-        };
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let chunk = level.chunk(BlockPos::new(origin_x + dx * 16, 0, origin_z + dz * 16));
-                if let Some(biomes) = chunk.palette_biomes() {
-                    for &biome in biomes {
-                        add(biome);
-                    }
-                    continue;
+        // noise biomes instead. Each distinct possible biome ORs its precomputed per-step
+        // feature bitset into `active` once.
+        let mut seen_stack = [0u64; 4];
+        let mut seen_heap = Vec::new();
+        let mut active_stack = [0u64; 32];
+        let mut active_heap = Vec::new();
+        let active: &mut [u64] = if features && self.total_step_words > 0 {
+            let seen: &mut [u64] = if self.possible_count <= 256 {
+                &mut seen_stack
+            } else {
+                seen_heap.resize(self.possible_count.div_ceil(64), 0);
+                &mut seen_heap
+            };
+            let active: &mut [u64] = if self.total_step_words <= 32 {
+                &mut active_stack[..self.total_step_words]
+            } else {
+                active_heap.resize(self.total_step_words, 0);
+                &mut active_heap
+            };
+            let total_words = self.total_step_words;
+            let mut add = |biome: BiomeId| {
+                let Some(&slot) = self.possible_biome_slot.get(usize::from(biome)) else {
+                    return;
+                };
+                if slot == u32::MAX {
+                    return;
                 }
-                for section in chunk.biome_sections() {
-                    section.biomes().for_each_count(|biome, count| {
-                        if count > 0 {
+                let slot = slot as usize;
+                let word = slot >> 6;
+                let bit = 1u64 << (slot & 63);
+                if seen[word] & bit == 0 {
+                    seen[word] |= bit;
+                    let start = slot * total_words;
+                    let row = &self.biome_feature_bits[start..start + total_words];
+                    for (dst, &src) in active.iter_mut().zip(row) {
+                        *dst |= src;
+                    }
+                }
+            };
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let chunk = level.chunk(BlockPos::new(origin_x + dx * 16, 0, origin_z + dz * 16));
+                    if let Some(biomes) = chunk.palette_biomes() {
+                        for &biome in biomes {
                             add(biome);
                         }
-                    });
+                        continue;
+                    }
+                    for section in chunk.biome_sections() {
+                        section.biomes().for_each_count(|biome, count| {
+                            if count > 0 {
+                                add(biome);
+                            }
+                        });
+                    }
                 }
             }
-        }
+            active
+        } else {
+            &mut []
+        };
 
         // The per-chunk factors of the feature rules, asked once the first feature needs them.
         let mut factors = [1.0; MAX_FEATURE_FACTORS as usize];
         let mut factors_known = self.factors.is_none();
-        let mut indices: Vec<i32> = Vec::new();
         let generation_steps = DECORATION_STEPS.max(self.steps.len());
         for step in 0..generation_steps {
             let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1050,67 +1179,66 @@ impl FeatureSet {
                     panic_message(payload.as_ref())
                 );
             }
-            if !features {
+            if !features || self.total_step_words == 0 {
                 continue;
             }
             let Some(features) = self.steps.get(step) else {
                 continue;
             };
-            indices.clear();
-            for &biome in &possible {
-                if let Some(list) = self.env.parsed.biome_steps[usize::from(biome)].get(step) {
-                    for feature in list {
-                        indices.push(self.step_index[step][feature]);
-                    }
-                }
-            }
-            indices.sort_unstable();
-            indices.dedup();
-            for &index in &indices {
-                let id = features[jcast::index(index)];
-                random.set_feature_seed(feature_seed, index, jcast::len(step));
-                let mut ctx = FeatureContext {
-                    level,
-                    env: &self.env,
-                    random: &mut random,
-                };
-                // Vanilla stops the server when a feature fails (a data pack feature reaching
-                // outside the region, #607); here the chunk goes on without that feature.
-                let scale = if self.scales.is_empty() {
-                    1.0
-                } else {
-                    match self.scales.get(&id) {
-                        None => 1.0,
-                        Some(scale) => {
-                            if !factors_known && let Some(source) = &self.factors {
-                                source.factors(center, &mut factors[..self.factor_count]);
-                                factors_known = true;
-                            }
-                            scale.at(&factors)
-                        }
-                    }
-                };
-                let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if scale == 1.0 {
-                        place_placed(&mut ctx, id, origin, Some(id));
+            let start = self.step_offsets[step];
+            let end = self.step_offsets[step + 1];
+            for (word_idx, &word) in active[start..end].iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let index_usize = word_idx * 64 + bit;
+                    let index = jcast::len(index_usize);
+                    let id = features[index_usize];
+                    random.set_feature_seed(feature_seed, index, jcast::len(step));
+                    let mut ctx = FeatureContext {
+                        level,
+                        env: &self.env,
+                        random: &mut random,
+                    };
+                    // Vanilla stops the server when a feature fails (a data pack feature reaching
+                    // outside the region, #607); here the chunk goes on without that feature.
+                    let scale = if self.scales.is_empty() {
+                        1.0
                     } else {
-                        place_scaled(&mut ctx, id, origin, scale, feature_seed, index, step);
+                        match self.scales.get(&id) {
+                            None => 1.0,
+                            Some(scale) => {
+                                if !factors_known && let Some(source) = &self.factors {
+                                    source.factors(center, &mut factors[..self.factor_count]);
+                                    factors_known = true;
+                                }
+                                scale.at(&factors)
+                            }
+                        }
+                    };
+                    let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if scale == 1.0 {
+                            place_placed(&mut ctx, id, origin, Some(id));
+                        } else {
+                            place_scaled(&mut ctx, id, origin, scale, feature_seed, index, step);
+                        }
+                    }));
+                    if let Err(payload) = placed {
+                        log::error!(
+                            "Feature {} failed in chunk {}, {}; the chunk goes on without it: {}",
+                            self.env
+                                .parsed
+                                .registry
+                                .placed(id)
+                                .name
+                                .as_deref()
+                                .unwrap_or("(inline)"),
+                            center.x,
+                            center.z,
+                            panic_message(payload.as_ref())
+                        );
                     }
-                }));
-                if let Err(payload) = placed {
-                    log::error!(
-                        "Feature {} failed in chunk {}, {}; the chunk goes on without it: {}",
-                        self.env
-                            .parsed
-                            .registry
-                            .placed(id)
-                            .name
-                            .as_deref()
-                            .unwrap_or("(inline)"),
-                        center.x,
-                        center.z,
-                        panic_message(payload.as_ref())
-                    );
                 }
             }
         }

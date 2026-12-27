@@ -40,6 +40,43 @@ use soulshale_data::version::DATA_VERSION;
 use crate::compression::{LARGE_RECORD, index_len, large_fits, zstd_compress, zstd_decompress};
 use crate::upgrade::{IdRemap, Upgrades};
 
+/// Reusable per-thread scratch buffers for [`OwnCodec::encode_into`].
+struct EncodeScratch {
+    biome_sections: Vec<Option<PalettedContainer<BlockBiomes>>>,
+    noise_sections: Vec<Option<PalettedContainer<Biomes>>>,
+    biomes: Vec<u16>,
+    seen: Vec<u64>,
+}
+
+impl EncodeScratch {
+    #[inline]
+    fn clear_biomes(&mut self) {
+        for &id in &self.biomes {
+            self.seen[usize::from(id) >> 6] = 0;
+        }
+        self.biomes.clear();
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.biome_sections.clear();
+        self.noise_sections.clear();
+        self.clear_biomes();
+    }
+}
+
+thread_local! {
+    static ENCODE_SCRATCH: std::cell::RefCell<EncodeScratch> =
+        const {
+            std::cell::RefCell::new(EncodeScratch {
+                biome_sections: Vec::new(),
+                noise_sections: Vec::new(),
+                biomes: Vec::new(),
+                seen: Vec::new(),
+            })
+        };
+}
+
 /// Version of the record layout.
 const RECORD_VERSION: u8 = 3;
 /// Default zstd level (`storage.own-format.compression-level`).
@@ -158,65 +195,96 @@ impl OwnCodec {
         // containers are written as Vanilla loads them after a save (`repacked`); every id
         // they hold gets a name, also palette entries no biome uses any more (#142: they
         // were left out, so such records could not be read back).
-        let biome_sections: Vec<_> = c.sections().iter().map(|s| s.biomes().repacked()).collect();
-        let noise: Option<Vec<_>> = chunk
-            .noise_biomes
-            .as_deref()
-            .filter(|noise| noise.len() == c.sections().len())
-            .map(|noise| noise.iter().map(PalettedContainer::repacked).collect());
-        let mut biomes: Vec<u16> = Vec::new();
-        let mut add = |id: u16| {
-            if !biomes.contains(&id) {
-                biomes.push(id);
+        ENCODE_SCRATCH.with_borrow_mut(|scratch| {
+            scratch.reset();
+            let EncodeScratch {
+                biome_sections,
+                noise_sections,
+                biomes,
+                seen,
+            } = scratch;
+            biome_sections.extend(c.sections().iter().map(|s| s.biomes().repacked()));
+            let stored_noise = chunk
+                .noise_biomes
+                .as_deref()
+                .filter(|noise| noise.len() == c.sections().len());
+            if let Some(stored) = stored_noise {
+                noise_sections.extend(stored.iter().map(PalettedContainer::repacked));
             }
-        };
-        for (section, repacked) in c.sections().iter().zip(&biome_sections) {
-            match repacked.as_ref().unwrap_or(section.biomes()).data() {
-                ContainerData::Single(id) => add(*id),
-                ContainerData::Indirect { palette, .. } => palette.iter().for_each(|&id| add(id)),
-                ContainerData::Direct { bits, data } => {
-                    bits::for_each(data, *bits, BlockBiomes::ENTRIES, |_, id| add(id as u16));
+            let mut last_id = u32::MAX;
+            let mut add = |id: u16| {
+                let wide = u32::from(id);
+                if wide == last_id {
+                    return;
+                }
+                last_id = wide;
+                let word = usize::from(id) >> 6;
+                let mask = 1u64 << (id & 63);
+                if word >= seen.len() {
+                    seen.resize(word + 1, 0);
+                }
+                let slot = &mut seen[word];
+                if *slot & mask == 0 {
+                    *slot |= mask;
+                    biomes.push(id);
+                }
+            };
+            for (section, repacked) in c.sections().iter().zip(biome_sections.iter()) {
+                match repacked.as_ref().unwrap_or(section.biomes()).data() {
+                    ContainerData::Single(id) => add(*id),
+                    ContainerData::Indirect { palette, .. } => {
+                        palette.iter().for_each(|&id| add(id));
+                    }
+                    ContainerData::Direct { bits, data } => {
+                        bits::for_each(data, *bits, BlockBiomes::ENTRIES, |_, id| add(id as u16));
+                    }
                 }
             }
-        }
-        if let (Some(stored), Some(repacked)) = (chunk.noise_biomes.as_deref(), &noise) {
-            for (container, repacked) in stored.iter().zip(repacked) {
+            if let Some(stored) = stored_noise {
+                for (container, repacked) in stored.iter().zip(noise_sections.iter()) {
+                    repacked
+                        .as_ref()
+                        .unwrap_or(container)
+                        .for_each_in_palette(&mut add);
+                }
+            }
+            out.extend_from_slice(&(biomes.len() as u16).to_le_bytes());
+            for &id in biomes.iter() {
+                let name = self
+                    .info
+                    .biomes
+                    .get(usize::from(id))
+                    .map_or(names::worldgen::biome::PLAINS, String::as_str);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(name.as_bytes());
+            }
+            for &id in biomes.iter() {
+                seen[usize::from(id) >> 6] = 0;
+            }
+            biomes.clear();
+            for (section, repacked) in c.sections().iter().zip(biome_sections.iter()) {
+                match section.blocks().repacked() {
+                    Some(blocks) => blocks.write(&mut out),
+                    None => section.blocks().write(&mut out),
+                }
                 repacked
                     .as_ref()
-                    .unwrap_or(container)
-                    .for_each_in_palette(&mut add);
+                    .unwrap_or(section.biomes())
+                    .write(&mut out);
             }
-        }
-        out.extend_from_slice(&(biomes.len() as u16).to_le_bytes());
-        for id in biomes {
-            let name = self
-                .info
-                .biomes
-                .get(usize::from(id))
-                .map_or(names::worldgen::biome::PLAINS, String::as_str);
-            out.extend_from_slice(&id.to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(name.as_bytes());
-        }
-        for (section, repacked) in c.sections().iter().zip(&biome_sections) {
-            match section.blocks().repacked() {
-                Some(blocks) => blocks.write(&mut out),
-                None => section.blocks().write(&mut out),
-            }
-            repacked
-                .as_ref()
-                .unwrap_or(section.biomes())
-                .write(&mut out);
-        }
-        match (chunk.noise_biomes.as_deref(), &noise) {
-            (Some(stored), Some(repacked)) => {
-                out.push(1);
-                for (container, repacked) in stored.iter().zip(repacked) {
-                    repacked.as_ref().unwrap_or(container).write(&mut out);
+            match stored_noise {
+                Some(stored) => {
+                    out.push(1);
+                    for (container, repacked) in stored.iter().zip(noise_sections.iter()) {
+                        repacked.as_ref().unwrap_or(container).write(&mut out);
+                    }
                 }
+                None => out.push(0),
             }
-            _ => out.push(0),
-        }
+            biome_sections.clear();
+            noise_sections.clear();
+        });
         let light = c.light();
         for layer in light.sky().iter().chain(light.block()) {
             match layer {

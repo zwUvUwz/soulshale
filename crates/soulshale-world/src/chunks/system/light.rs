@@ -19,13 +19,34 @@ fn area_index(center: ChunkPos, at: ChunkPos) -> usize {
     jcast::index((at.z - center.z + 1) * 3 + (at.x - center.x + 1))
 }
 
-/// The fewest changed chunks a light update takes while most of the updates before it were
-/// thrown away. Changed chunks lie close together where chunks are generated, so a large update
-/// is one group whose light is thrown away when any chunk it writes gets busy or lit meanwhile,
-/// which grows likelier the longer it runs: without the smaller updates, a fast generation
-/// threw nearly every update away again for seconds while the queue grew, and the chunks around
-/// the queued ones could not unload.
-const MIN_RELIGHTS: usize = 32;
+/// The fewest changed chunks a light update takes while over a quarter of the updates before it
+/// were thrown away. Changed chunks lie close together where chunks are generated, so a large
+/// update is one group whose light is thrown away when any chunk it writes gets busy or lit
+/// meanwhile, which grows likelier the longer it runs: without the smaller updates, a fast
+/// generation threw nearly half of every update away again while the queue grew, and the chunks
+/// around the queued ones could not unload.
+const MIN_RELIGHTS: usize = 8;
+
+/// Computes the next `relight_cap` from the previous cap and the latest batch's `(computed,
+/// thrown)` chunk counts. Shrinks once more than 25% of a batch is discarded (halving down to
+/// [`MIN_RELIGHTS`]), holds steady on lower discard rates for hysteresis, and doubles when none
+/// were thrown away.
+fn next_relight_cap(cap: usize, computed: usize, thrown: usize) -> usize {
+    if thrown > computed / 4 {
+        (computed / 2).max(MIN_RELIGHTS)
+    } else if thrown == 0 {
+        cap.saturating_mul(2)
+    } else {
+        cap
+    }
+}
+
+/// Whether two changed chunks have overlapping 3 × 3 light areas (so [`RelightGroups`] puts them
+/// in the same group and discards both on a conflict in either).
+#[inline]
+fn areas_overlap(a: ChunkPos, b: ChunkPos) -> bool {
+    a.x.abs_diff(b.x) <= 2 && a.z.abs_diff(b.z) <= 2
+}
 
 /// The most changed blocks one light update takes (but one chunk at least): four chunks with 16
 /// sections replaced each, some ten milliseconds of work. More would need memory for all of
@@ -224,6 +245,20 @@ impl ChunkSystem {
         }
     }
 
+    /// Whether any chunk in the 3 × 3 area around `center` is still loading, below
+    /// [`ChunkStatus::Light`], or not yet lit: a light update touching it is likelier to collide
+    /// with an incoming step and be thrown away.
+    fn touches_volatile(&self, center: ChunkPos) -> bool {
+        around(center).any(|pos| {
+            self.protos.get(&pos).is_some_and(|holder| {
+                let Some(chunk) = holder.chunk.as_ref() else {
+                    return true;
+                };
+                chunk.status < ChunkStatus::Light || !chunk.light_on
+            })
+        })
+    }
+
     /// Starts one light update for those of the `pending` chunks that can be updated now, at
     /// most `max` and, of a large edit, [`RELIGHT_BLOCKS`] changes (but one chunk at least). A
     /// chunk waits while a job writes one of the chunks its light can reach.
@@ -232,14 +267,12 @@ impl ChunkSystem {
     /// gets the chunks around those it writes too: else the chunks between two parts would keep
     /// layers that go when one update lights them together.
     fn start_relight(&mut self, pending: Vec<ChunkPos>, max: usize, port: &mut impl LivePort) {
-        let mut changes = Vec::new();
-        let mut count = 0;
-        let mut read: Vec<Arc<ProtoChunk>> = Vec::new();
-        let mut in_read = FxHashSet::default();
+        let urgent = self.light_waited || self.winding_down || !self.awaited_light.is_empty();
+        let prefer_settled = !self.light_parts && !urgent;
+        let high_churn = prefer_settled && self.relight_cap <= MIN_RELIGHTS;
+        let mut settled: Vec<ChunkPos> = Vec::new();
+        let mut volatile: Vec<ChunkPos> = Vec::new();
         for center in pending {
-            if changes.len() >= max {
-                break;
-            }
             let lit = match self.protos.get(&center) {
                 Some(holder) => holder
                     .status()
@@ -262,6 +295,32 @@ impl ChunkSystem {
             });
             if busy {
                 continue;
+            }
+            if prefer_settled && self.touches_volatile(center) {
+                if volatile.len() < max
+                    && (!high_churn || !volatile.iter().any(|&c| areas_overlap(c, center)))
+                {
+                    volatile.push(center);
+                }
+            } else if !high_churn || !settled.iter().any(|&c| areas_overlap(c, center)) {
+                settled.push(center);
+                if settled.len() >= max {
+                    break;
+                }
+            }
+        }
+        let chosen = if !settled.is_empty() {
+            settled
+        } else {
+            volatile
+        };
+        let mut changes = Vec::new();
+        let mut count = 0;
+        let mut read: Vec<Arc<ProtoChunk>> = Vec::new();
+        let mut in_read = FxHashSet::default();
+        for center in chosen {
+            if changes.len() >= max {
+                break;
             }
             if self.light_parts
                 && count > 0
@@ -443,13 +502,7 @@ impl ChunkSystem {
             }
         }
         self.relights.discarded += thrown as u64;
-        self.relight_cap = if thrown * 2 > computed {
-            (computed / 2).max(MIN_RELIGHTS)
-        } else if thrown == 0 {
-            self.relight_cap.saturating_mul(2)
-        } else {
-            self.relight_cap
-        };
+        self.relight_cap = next_relight_cap(self.relight_cap, computed, thrown);
         light.retain(|(pos, _)| !discarded(&mut groups, *pos));
         // The sections next to changed borders in the chunks around (`aroundAndAtBlockPos`).
         let mut around: FxHashMap<ChunkPos, LightChange> = FxHashMap::default();
@@ -661,5 +714,47 @@ impl RelightGroups {
     fn of(&mut self, pos: ChunkPos) -> Option<usize> {
         let owner = *self.owner.get(&pos)?;
         Some(self.root(owner))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relight_cap_shrinks_above_quarter_discard() {
+        // Profile ratios (~48% discarded) must shrink instead of staying pinned.
+        assert_eq!(next_relight_cap(usize::MAX, 64, 31), 32);
+        assert_eq!(next_relight_cap(64, 32, 9), 16);
+        assert_eq!(next_relight_cap(16, 16, 5), MIN_RELIGHTS);
+        // Floors at MIN_RELIGHTS even on complete discard or tiny batches.
+        assert_eq!(next_relight_cap(MIN_RELIGHTS, 8, 8), MIN_RELIGHTS);
+        assert_eq!(next_relight_cap(32, 1, 1), MIN_RELIGHTS);
+        // Hysteresis: <=25% discard keeps current cap.
+        assert_eq!(next_relight_cap(64, 32, 8), 64);
+        assert_eq!(next_relight_cap(16, 8, 2), 16);
+        // Zero discard doubles with saturation.
+        assert_eq!(next_relight_cap(MIN_RELIGHTS, 8, 0), MIN_RELIGHTS * 2);
+        assert_eq!(next_relight_cap(usize::MAX, 64, 0), usize::MAX);
+        // Overflow safety on large thrown values.
+        assert_eq!(
+            next_relight_cap(64, usize::MAX, usize::MAX),
+            (usize::MAX / 2).max(MIN_RELIGHTS)
+        );
+    }
+
+    #[test]
+    fn areas_overlap_matches_relight_groups() {
+        let origin = ChunkPos::new(0, 0);
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                let other = ChunkPos::new(dx, dz);
+                let mut groups = RelightGroups::new([origin, other].into_iter());
+                let same_group = groups.of(origin) == groups.of(other);
+                assert_eq!(areas_overlap(origin, other), same_group, "at {other:?}");
+            }
+        }
+        assert!(areas_overlap(ChunkPos::new(-5, 10), ChunkPos::new(-3, 8)));
+        assert!(!areas_overlap(ChunkPos::new(-5, 10), ChunkPos::new(-2, 10)));
     }
 }

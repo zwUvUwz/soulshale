@@ -20,9 +20,10 @@ use soulshale_platform::thread::{Inbox, lock_briefly};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::container::{BlockBiomes, PalettedContainer};
+use crate::bits::{self, Word};
+use crate::container::{BlockBiomes, BlockStates, ContainerData, PalettedContainer, Strategy};
 use crate::facts::{self, BlockStateId};
-use crate::section::Section;
+use crate::section::{Section, SectionSummary};
 
 /// The block state id of `minecraft:air` (the first state of the first block).
 const AIR: u16 = 0;
@@ -94,6 +95,7 @@ impl DensePool {
             air: Arc::clone(&self.air),
             pool: Arc::clone(self),
         };
+        let airs = air_states();
         for section in (0..count).filter(|&section| !air_only(section)) {
             let mut own = self.array();
             #[allow(
@@ -101,10 +103,16 @@ impl DensePool {
                 reason = "the pool hands out a fresh, unshared array"
             )]
             let array = Arc::get_mut(&mut own).expect("fresh array");
-            for (column, states) in states.chunks_exact(height).enumerate() {
-                array[column << 4..][..16].copy_from_slice(&states[section << 4..][..16]);
+            let y_start = section << 4;
+            for (dst, src) in array
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(states.chunks_exact(height))
+            {
+                dst.copy_from_slice(&src[y_start..y_start + 16]);
             }
-            blocks.non_air[section] = DenseBlocks::count_all(&array[..]);
+            blocks.non_air[section] = DenseBlocks::count_all_with(array, airs);
             blocks.sections[section] = own;
         }
         Some(blocks)
@@ -319,11 +327,19 @@ impl DenseBlocks {
     /// The non-air states among `states` ([`Self::count`] summed, without a lookup per state).
     #[inline]
     pub fn count_all(states: &[u16]) -> u16 {
-        match air_states() {
-            Some([a, b, c]) => states
-                .iter()
-                .map(|&s| u16::from((s != a) && (s != b) && (s != c)))
-                .sum(),
+        Self::count_all_with(states, air_states())
+    }
+
+    #[inline]
+    fn count_all_with(states: &[u16], airs: Option<[u16; 3]>) -> u16 {
+        match airs {
+            Some([a, b, c]) => {
+                let mut count = 0u16;
+                for &s in states {
+                    count = count.wrapping_add(u16::from((s != a) & (s != b) & (s != c)));
+                }
+                count
+            }
             None => states.iter().map(|&s| Self::count(s)).sum(),
         }
     }
@@ -352,10 +368,34 @@ impl DenseBlocks {
     /// column by column ([`Section::from_columns`]).
     pub fn pack_section(&self, section: usize, biomes: PalettedContainer<BlockBiomes>) -> Section {
         if self.is_air(section) {
-            return Section::from_containers(PalettedContainer::new(AIR), biomes);
+            return Section::from_trusted(
+                PalettedContainer::new(AIR),
+                biomes,
+                SectionSummary::default(),
+            );
         }
-        let columns = self.sections[section].as_chunks::<16>().0;
-        Section::from_columns(|c| &columns[c], biomes)
+        let states = &*self.sections[section];
+        let first = states[0];
+        if states
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .all(|chunk| chunk.iter().fold(0u16, |d, &s| d | (s ^ first)) == 0)
+        {
+            let mut summary = SectionSummary::default();
+            summary_add(&mut summary, first, ENTRIES as u16);
+            return Section::from_trusted(PalettedContainer::new(first), biomes, summary);
+        }
+        let columns = states.as_chunks::<16>().0;
+        if let Some((blocks, summary)) = pack_nibbles(columns) {
+            return Section::from_trusted(blocks, biomes, summary);
+        }
+        if let Some((blocks, summary)) = pack_wide(columns) {
+            return Section::from_trusted(blocks, biomes, summary);
+        }
+        let mut values = [0u16; ENTRIES];
+        self.copy_section(section, &mut values);
+        Section::from_containers(PalettedContainer::from_values(&values), biomes)
     }
 
     /// A read view of `section`.
@@ -366,6 +406,242 @@ impl DenseBlocks {
             section,
         }
     }
+}
+
+#[inline]
+fn summary_add(summary: &mut SectionSummary, state: BlockStateId, count: u16) {
+    let flags = facts::block_flags(state);
+    if flags & facts::AIR != 0 {
+        return;
+    }
+    summary.non_air = summary.non_air.wrapping_add(count);
+    if flags & facts::RANDOM_TICKING != 0 {
+        summary.ticking_blocks = summary.ticking_blocks.wrapping_add(count);
+    }
+    if flags & facts::FLUID != 0 {
+        summary.fluids = summary.fluids.wrapping_add(count);
+        if flags & facts::FLUID_RANDOM_TICKING != 0 {
+            summary.ticking_fluids = summary.ticking_fluids.wrapping_add(count);
+        }
+    }
+    if flags & facts::SPECIAL_COLLISION != 0 {
+        summary.special_collision = summary.special_collision.wrapping_add(count);
+    }
+    if flags & facts::CONDUCTOR != 0 {
+        summary.conductors = summary.conductors.wrapping_add(count);
+    }
+}
+
+/// Packs a non-uniform section with at most 16 distinct states using stack scratch only.
+/// Returns `None` if a 17th state is encountered.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "palette indices fit in u8 (<= 16), section indices fit in u16 (< 4096), counts <= 4096"
+)]
+fn pack_nibbles(columns: &[[u16; 16]]) -> Option<(PalettedContainer<BlockStates>, SectionSummary)> {
+    let mut found = [0u16; 16];
+    let mut first = [u16::MAX; 16];
+    let mut counts = [0u32; 16];
+    let mut last = columns[0][0];
+    found[0] = last;
+    first[0] = 0;
+    let mut found_len = 1usize;
+    let (mut last_id, mut run) = (0usize, 0u32);
+    let mut words = [0u64; 256];
+    for z in 0..16 {
+        let mut row = [0u64; 16];
+        for x in 0..16 {
+            let c = (z << 4) | x;
+            let states = &columns[c];
+            let shift = x * 4;
+            let bottom = states[0];
+            if states
+                .iter()
+                .fold(0u16, |differ, &state| differ | (state ^ bottom))
+                == 0
+            {
+                if bottom != last {
+                    counts[last_id] += run;
+                    run = 0;
+                    last = bottom;
+                    last_id = match found[..found_len].iter().position(|&e| e == bottom) {
+                        Some(id) => id,
+                        None if found_len < 16 => {
+                            found[found_len] = bottom;
+                            found_len += 1;
+                            found_len - 1
+                        }
+                        None => return None,
+                    };
+                }
+                run += 16;
+                first[last_id] = first[last_id].min(c as u16);
+                let bits = (last_id as u64) << shift;
+                for word in &mut row {
+                    *word |= bits;
+                }
+                continue;
+            }
+            for (y, &state) in states.iter().enumerate() {
+                if state != last {
+                    counts[last_id] += run;
+                    run = 0;
+                    last = state;
+                    last_id = match found[..found_len].iter().position(|&e| e == state) {
+                        Some(id) => id,
+                        None if found_len < 16 => {
+                            found[found_len] = state;
+                            found_len += 1;
+                            found_len - 1
+                        }
+                        None => return None,
+                    };
+                    first[last_id] = first[last_id].min(((y << 8) | c) as u16);
+                } else if y == 0 {
+                    first[last_id] = first[last_id].min(c as u16);
+                }
+                run += 1;
+                row[y] |= (last_id as u64) << shift;
+            }
+        }
+        for (y, word) in row.into_iter().enumerate() {
+            words[(y << 4) | z] = word;
+        }
+    }
+    counts[last_id] += run;
+    if found_len == 1 {
+        let mut summary = SectionSummary::default();
+        summary_add(&mut summary, found[0], ENTRIES as u16);
+        return Some((PalettedContainer::new(found[0]), summary));
+    }
+    let mut order = [0u8; 16];
+    for (i, slot) in order[..found_len].iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    order[..found_len].sort_unstable_by_key(|&id| first[usize::from(id)]);
+    let mut remap = [0u8; 16];
+    let mut palette = Vec::with_capacity(found_len);
+    let mut summary = SectionSummary::default();
+    let mut identity = true;
+    for (new, &old) in order[..found_len].iter().enumerate() {
+        let old_idx = usize::from(old);
+        identity &= new == old_idx;
+        remap[old_idx] = new as u8;
+        let state = found[old_idx];
+        palette.push(state);
+        if counts[old_idx] > 0 {
+            summary_add(&mut summary, state, counts[old_idx] as u16);
+        }
+    }
+    let data: Box<[Word]> = if identity {
+        words.iter().map(|word| word.to_be_bytes()).collect()
+    } else {
+        let pairs: [u8; 256] = std::array::from_fn(|b| remap[b & 15] | (remap[b >> 4] << 4));
+        words
+            .iter()
+            .map(|word| {
+                let mut bytes = word.to_le_bytes().map(|b| pairs[usize::from(b)]);
+                bytes.reverse();
+                bytes
+            })
+            .collect()
+    };
+    Some((
+        PalettedContainer::from_trusted(ContainerData::Indirect {
+            bits: 4,
+            palette,
+            data,
+        }),
+        summary,
+    ))
+}
+
+/// Packs a section with 17..=256 distinct states using stack scratch and open-addressing lookup.
+/// Returns `None` if more than 256 distinct states are encountered.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "palette indices fit in u8 (<= 255), section indices fit in u16 (< 4096), counts <= 4096"
+)]
+fn pack_wide(columns: &[[u16; 16]]) -> Option<(PalettedContainer<BlockStates>, SectionSummary)> {
+    let mut indices = [0u8; ENTRIES];
+    let mut found = [0u16; 256];
+    let mut first = [u16::MAX; 256];
+    let mut counts = [0u32; 256];
+    let mut slots = [0u16; 1024];
+    let mut last = columns[0][0];
+    found[0] = last;
+    first[0] = 0;
+    slots[(usize::from(last).wrapping_mul(40503)) & 1023] = 1;
+    let mut found_len = 1usize;
+    let mut last_id = 0usize;
+    let mut run = 0usize;
+    for (c, states) in columns.iter().enumerate() {
+        for (y, &value) in states.iter().enumerate() {
+            let index = (y << 8) | c;
+            if value != last {
+                let pos = (c << 4) | y;
+                counts[last_id] += (pos - run) as u32;
+                run = pos;
+                last = value;
+                let mut at = (usize::from(value).wrapping_mul(40503)) & 1023;
+                last_id = loop {
+                    let slot = &mut slots[at];
+                    let entry = usize::from(*slot);
+                    if entry == 0 {
+                        if found_len == 256 {
+                            return None;
+                        }
+                        found[found_len] = value;
+                        found_len += 1;
+                        *slot = found_len as u16;
+                        break found_len - 1;
+                    }
+                    if found[entry - 1] == value {
+                        break entry - 1;
+                    }
+                    at = (at + 1) & 1023;
+                };
+                first[last_id] = first[last_id].min(index as u16);
+            } else if y == 0 {
+                first[last_id] = first[last_id].min(index as u16);
+            }
+            indices[index] = last_id as u8;
+        }
+    }
+    counts[last_id] += (ENTRIES - run) as u32;
+    if found_len == 1 {
+        let mut summary = SectionSummary::default();
+        summary_add(&mut summary, found[0], ENTRIES as u16);
+        return Some((PalettedContainer::new(found[0]), summary));
+    }
+    let mut order = [0u8; 256];
+    for (i, slot) in order[..found_len].iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    order[..found_len].sort_unstable_by_key(|&id| first[usize::from(id)]);
+    let mut remap = [0u8; 256];
+    let mut palette = Vec::with_capacity(found_len);
+    let mut summary = SectionSummary::default();
+    for (new, &old) in order[..found_len].iter().enumerate() {
+        let old_idx = usize::from(old);
+        remap[old_idx] = new as u8;
+        let state = found[old_idx];
+        palette.push(state);
+        if counts[old_idx] > 0 {
+            summary_add(&mut summary, state, counts[old_idx] as u16);
+        }
+    }
+    let needed = (found_len - 1).bit_width() as u8;
+    let bits = BlockStates::indirect_bits(needed).unwrap_or(8).max(needed);
+    let data = bits::pack(ENTRIES, bits, |i| u32::from(remap[usize::from(indices[i])]));
+    Some((
+        PalettedContainer::from_trusted(ContainerData::Indirect {
+            bits,
+            palette,
+            data,
+        }),
+        summary,
+    ))
 }
 
 /// The states that count as air (`isAir`: air, cave air, void air), if there are at most
@@ -495,6 +771,61 @@ mod tests {
 
     use super::*;
     use crate::test_support::{self, STONE};
+
+    #[test]
+    fn pack_section_matches_from_columns() {
+        test_support::install();
+        let pool = DensePool::new(8);
+        let check = |states: &[u16]| {
+            let dense = pool.from_columns(states, 16, |s| {
+                states[s * 16..(s + 1) * 16].iter().all(|&b| b == AIR)
+            });
+            let dense = dense.unwrap();
+            let biomes = PalettedContainer::new(0);
+            let packed = dense.pack_section(0, biomes.clone());
+            let columns = dense.section_states(0).as_chunks::<16>().0;
+            let expected = Section::from_columns(|c| &columns[c], biomes);
+            assert_eq!(packed, expected);
+        };
+        // Air section (shared), single non-air (stone), single non-air (water).
+        check(&[AIR; ENTRIES]);
+        check(&[STONE; ENTRIES]);
+        check(&[test_support::WATER; ENTRIES]);
+        // Reverted non-shared air section.
+        let mut reverted = pool.from_columns(&[STONE; ENTRIES], 16, |_| false).unwrap();
+        let mut w = reverted.section_writer(0);
+        for i in 0..ENTRIES {
+            w.set(i, AIR);
+        }
+        drop(w);
+        assert_eq!(
+            reverted.pack_section(0, PalettedContainer::new(0)),
+            Section::from_columns(|_| &[AIR; 16], PalettedContainer::new(0))
+        );
+        // 2..=16 distinct states with out-of-order columns and wrap-around at y=0.
+        let mut nibbles = vec![STONE; ENTRIES];
+        nibbles[15] = test_support::WATER;
+        nibbles[16] = test_support::WATER;
+        nibbles[512 + 3] = test_support::TICKING;
+        nibbles[1024] = test_support::LEAVES;
+        check(&nibbles);
+        // 17..=256 distinct states (including exact 256 boundary) with y=0 wrap-around.
+        for count in [17usize, 64, 256] {
+            let mut wide = vec![STONE; ENTRIES];
+            for i in 0..count {
+                wide[(i * 13) % ENTRIES] = i as u16;
+            }
+            wide[15] = wide[0];
+            wide[16] = wide[0];
+            check(&wide);
+        }
+        // > 256 distinct states (direct palette).
+        let mut direct = vec![STONE; ENTRIES];
+        for i in 0..300 {
+            direct[(i * 11) % ENTRIES] = i as u16;
+        }
+        check(&direct);
+    }
 
     #[test]
     fn arrays_are_reused_and_capped() {

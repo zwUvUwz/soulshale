@@ -10,6 +10,7 @@ use soulshale_base::ChunkPos;
 use soulshale_chunk::facts;
 use soulshale_data::block::{BlockState, STATE_COUNT};
 use soulshale_datapack::LoadedPacks;
+use soulshale_worldgen::parts::SharedParts;
 use soulshale_worldgen::settings::NoiseGeneratorSettings;
 use soulshale_worldgen::template::StructureTemplateManager;
 use soulshale_worldgen::{
@@ -68,6 +69,7 @@ fn init_packs() -> Result<LoadedPacks, Box<dyn std::error::Error>> {
 fn make_overworld(packs: &LoadedPacks, seed: i64) -> Result<TerrainGenerator, Box<dyn std::error::Error>> {
     let source = json!({"type": "minecraft:multi_noise", "preset": "minecraft:overworld"});
     let settings = NoiseGeneratorSettings::load(packs, "minecraft:overworld")?;
+    let parts = SharedParts::new(Arc::new(StructureTemplateManager::new(packs)));
     Ok(TerrainGenerator::with_settings(
         packs,
         DimensionSpec {
@@ -79,7 +81,7 @@ fn make_overworld(packs: &LoadedPacks, seed: i64) -> Result<TerrainGenerator, Bo
         },
         settings,
         seed,
-        Arc::new(StructureTemplateManager::new(packs)),
+        &parts,
     )?)
 }
 
