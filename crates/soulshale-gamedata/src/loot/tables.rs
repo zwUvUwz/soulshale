@@ -46,7 +46,10 @@ impl LootTables {
             }
             let data = root.join("data");
             let Ok(dir) = soulshale_datapack::files::read_dir(&data) else {
-                log::warn!("loot tables: {} has no data directory", root.display());
+                // A pack may have no data, like Vanilla's `minecart_improvements`.
+                if !soulshale_datapack::files::is_file(&root.join("pack.mcmeta")) {
+                    log::warn!("loot tables: {} has no data directory", root.display());
+                }
                 continue;
             };
             let mut namespaces: Vec<(String, PathBuf)> = dir
@@ -442,6 +445,12 @@ impl LootTables {
         self.modifier_ids.contains_key(id)
     }
 
+    /// The ids of the predicates in a tag (without `#`); `None` for an unknown tag.
+    #[inline]
+    pub fn predicate_tag(&self, tag: &str) -> Option<&[String]> {
+        self.tags.predicates.get(tag).map(Vec::as_slice)
+    }
+
     /// The JSON of the named predicate `id` (`data/<ns>/predicate/`).
     #[inline]
     pub fn predicate_json(&self, id: &str) -> Option<&Value> {
@@ -678,7 +687,7 @@ impl LootTables {
         clippy::needless_pass_by_value,
         reason = "test helper: takes the file lists as the tests build them"
     )]
-    pub(super) fn from_files(
+    pub(crate) fn from_files(
         tables: Vec<(String, Result<Value, String>)>,
         predicates: Vec<(String, Result<Value, String>)>,
         modifiers: Vec<(String, Result<Value, String>)>,
