@@ -21,6 +21,54 @@ use crate::anchor::{VerticalAnchor, codec_int};
 use crate::blocks::{BlockSet, parse_block_state};
 use soulshale_block::SupportType;
 
+/// Compact O(1) membership set of [`BiomeId`]s with inline storage for ids `< 128`.
+#[derive(Clone, Debug, Default)]
+pub struct BiomeMask {
+    inline: [u64; 2],
+    extra: Box<[u64]>,
+}
+
+impl BiomeMask {
+    /// Builds a mask from a list of biome ids.
+    pub fn from_ids(biomes: &[BiomeId]) -> Self {
+        let mut inline = [0u64; 2];
+        let max_id = biomes.iter().copied().max().unwrap_or(0) as usize;
+        let extra_words = if max_id >= 128 {
+            (max_id - 128) / 64 + 1
+        } else {
+            0
+        };
+        let mut extra = vec![0u64; extra_words];
+        for &b in biomes {
+            let id = b as usize;
+            if id < 128 {
+                inline[id >> 6] |= 1u64 << (id & 63);
+            } else {
+                let idx = id - 128;
+                extra[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        Self {
+            inline,
+            extra: extra.into_boxed_slice(),
+        }
+    }
+
+    /// Whether `biome` is in the mask.
+    #[inline]
+    pub fn contains(&self, biome: BiomeId) -> bool {
+        let id = biome as usize;
+        if id < 128 {
+            (self.inline[id >> 6] & (1u64 << (id & 63))) != 0
+        } else {
+            let idx = id - 128;
+            self.extra
+                .get(idx >> 6)
+                .is_some_and(|w| (w & (1u64 << (idx & 63))) != 0)
+        }
+    }
+}
+
 /// A block predicate (`BlockPredicate`).
 #[derive(Clone, Debug)]
 pub enum BlockPredicate {
@@ -40,7 +88,7 @@ pub enum BlockPredicate {
     /// `below_heightmap` (`BelowHeightmapPredicate`, 26.4): `y < getHeight(heightmap, x, z)`.
     BelowHeightmap { heightmap: HeightmapKind },
     /// `matching_biomes` (`MatchingBiomesPredicate`): the biome at the position is in the set.
-    MatchingBiomes { biomes: Vec<BiomeId> },
+    MatchingBiomes { biomes: BiomeMask },
     /// `has_sturdy_face` (`HasSturdyFacePredicate`): `isFaceSturdy(direction, FULL)`.
     HasSturdyFace {
         offset: BlockPos,
@@ -149,7 +197,7 @@ impl BlockPredicate {
                 heightmap: parse_heightmap(field(json, "heightmap")?)?,
             },
             "matching_biomes" => Self::MatchingBiomes {
-                biomes: parser.biome_set(field(json, "biomes")?)?,
+                biomes: BiomeMask::from_ids(&parser.biome_set(field(json, "biomes")?)?),
             },
             "has_sturdy_face" => Self::HasSturdyFace {
                 offset: offset()?,
@@ -211,7 +259,7 @@ impl BlockPredicate {
                 fluids.contains(fluid.info().fluid) && state.iter().all(|p| p.matches(fluid))
             }
             Self::BelowHeightmap { heightmap } => pos.y < level.height_at(*heightmap, pos.x, pos.z),
-            Self::MatchingBiomes { biomes } => biomes.contains(&level.biome(pos)),
+            Self::MatchingBiomes { biomes } => biomes.contains(level.biome(pos)),
             Self::HasSturdyFace { offset, direction } => soulshale_block::is_face_sturdy(
                 state_at(level, pos, *offset),
                 *direction,

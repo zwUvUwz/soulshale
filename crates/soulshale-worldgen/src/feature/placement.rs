@@ -513,11 +513,7 @@ fn biome_filter(ctx: &PlacementContext<'_, '_>, origin: BlockPos) -> bool {
         return false;
     };
     let biome = ctx.level.biome(origin);
-    ctx.env
-        .parsed
-        .biome_feature_sets
-        .get(usize::from(biome))
-        .is_some_and(|set| set.contains(&feature))
+    ctx.env.parsed.biome_has_feature(biome, feature)
 }
 
 /// `CountOnEveryLayerPlacement.modify`. The count is sampled again before every iteration, as

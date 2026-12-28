@@ -117,17 +117,18 @@ impl OreConfig {
         })
     }
 
-    /// The replacement for `state` at `pos`: the first target whose test passes, kept when
-    /// `checkAirExposure` agrees (later targets are not tried).
-    fn target_for<R: RandomSource>(
+    /// [`Self::target_for`] when the caller already resolved the height interval's `by_block`
+    /// table for `pos.y`.
+    #[inline]
+    fn target_for_interval<R: RandomSource>(
         &self,
+        by_block: Option<&[u8]>,
         state: BlockState,
         block_getter: impl Fn(BlockPos) -> BlockState + Copy,
         random: &mut R,
         pos: BlockPos,
     ) -> Option<&BlockReplacement> {
-        let interval = self.height_breaks.partition_point(|&y| y <= pos.y);
-        let first = match &self.by_block[interval] {
+        let first = match by_block {
             Some(by_block) => {
                 let passing = by_block
                     .get(usize::from(state.block().0))
@@ -145,6 +146,25 @@ impl OreConfig {
         (should_skip_air_check(random, self.discard_chance_on_air_exposure)
             || !is_adjacent_to_air(block_getter, pos))
         .then_some(target)
+    }
+
+    /// The replacement for `state` at `pos`: the first target whose test passes, kept when
+    /// `checkAirExposure` agrees (later targets are not tried).
+    fn target_for<R: RandomSource>(
+        &self,
+        state: BlockState,
+        block_getter: impl Fn(BlockPos) -> BlockState + Copy,
+        random: &mut R,
+        pos: BlockPos,
+    ) -> Option<&BlockReplacement> {
+        let interval = self.height_breaks.partition_point(|&y| y <= pos.y);
+        self.target_for_interval(
+            self.by_block[interval].as_deref(),
+            state,
+            block_getter,
+            random,
+            pos,
+        )
     }
 }
 
@@ -315,40 +335,57 @@ impl OreFeature {
                 }
                 let (cx, cz) = (chunk.0, chunk.1);
                 let interior = matches!(x & 15, 1..=14) && matches!(z & 15, 1..=14);
-                for y in y_min..=y_max {
-                    let section = ((y >> 4) - min_section) as usize;
-                    // The targets against the section's block; the first matching
-                    // replacement goes straight into the section.
-                    let pos = BlockPos::new(x, y, z);
-                    let shared = &**level;
-                    let this_chunk = shared.chunk_at(slot);
-                    let state = this_chunk.section_block(section, x, y, z);
-                    // `BulkSectionAccess.getBlockState`: air outside the build height.
-                    let block_getter = |p: BlockPos| {
-                        if interior || ((p.x >> 4) == cx && (p.z >> 4) == cz) {
-                            this_chunk.block(p.x, p.y, p.z)
-                        } else {
-                            shared.chunk(p).block(p.x, p.y, p.z)
-                        }
-                    };
-                    let target = self.config.target_for(state, block_getter, *random, pos);
-                    if let Some(replacement) = target.map(|target| target.state) {
-                        if reported {
-                            level.set_reported_section_block(pos, replacement);
-                        } else {
-                            level.chunk_at_mut(slot).set_section_block(
-                                section,
-                                x,
-                                y,
-                                z,
-                                replacement,
-                            );
-                            // `getSection` of a read-only chunk is its own: the ore lands in it.
-                            if read_only {
-                                level.note_read_only_write(pos, replacement);
+                let mut y = y_min;
+                while y <= y_max {
+                    let interval = self.config.height_breaks.partition_point(|&brk| brk <= y);
+                    let interval_end = self
+                        .config
+                        .height_breaks
+                        .get(interval)
+                        .map_or(y_max, |&brk| (brk - 1).min(y_max));
+                    let by_block = self.config.by_block[interval].as_deref();
+                    while y <= interval_end {
+                        let section = ((y >> 4) - min_section) as usize;
+                        // The targets against the section's block; the first matching
+                        // replacement goes straight into the section.
+                        let pos = BlockPos::new(x, y, z);
+                        let shared = &**level;
+                        let this_chunk = shared.chunk_at(slot);
+                        let state = this_chunk.section_block(section, x, y, z);
+                        // `BulkSectionAccess.getBlockState`: air outside the build height.
+                        let block_getter = |p: BlockPos| {
+                            if interior || ((p.x >> 4) == cx && (p.z >> 4) == cz) {
+                                this_chunk.block(p.x, p.y, p.z)
+                            } else {
+                                shared.chunk(p).block(p.x, p.y, p.z)
                             }
+                        };
+                        let target = self.config.target_for_interval(
+                            by_block,
+                            state,
+                            block_getter,
+                            *random,
+                            pos,
+                        );
+                        if let Some(replacement) = target.map(|target| target.state) {
+                            if reported {
+                                level.set_reported_section_block(pos, replacement);
+                            } else {
+                                level.chunk_at_mut(slot).set_section_block(
+                                    section,
+                                    x,
+                                    y,
+                                    z,
+                                    replacement,
+                                );
+                                // `getSection` of a read-only chunk is its own: the ore lands in it.
+                                if read_only {
+                                    level.note_read_only_write(pos, replacement);
+                                }
+                            }
+                            placed += 1;
                         }
-                        placed += 1;
+                        y += 1;
                     }
                 }
             }

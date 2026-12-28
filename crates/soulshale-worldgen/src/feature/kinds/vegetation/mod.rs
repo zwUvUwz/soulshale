@@ -163,11 +163,18 @@ impl FeatureType for BlockColumnFeature {
     }
 
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
-        let mut heights: Vec<i32> = Vec::with_capacity(self.layers.len());
+        let mut stack = [0i32; 8];
+        let mut heap = Vec::new();
+        let heights: &mut [i32] = if self.layers.len() <= stack.len() {
+            &mut stack[..self.layers.len()]
+        } else {
+            heap.resize(self.layers.len(), 0);
+            &mut heap
+        };
         let mut total: i32 = 0;
-        for layer in &self.layers {
+        for (slot, layer) in heights.iter_mut().zip(&self.layers) {
             let height = layer.height.sample(ctx.random);
-            heights.push(height);
+            *slot = height;
             total = total.wrapping_add(height);
         }
         if total == 0 {
@@ -176,13 +183,13 @@ impl FeatureType for BlockColumnFeature {
         let mut next = origin.relative(self.direction);
         for y in 0..total {
             if !self.allowed_placement.test(ctx.level, next) {
-                truncate(&mut heights, total, y, self.prioritize_tip);
+                truncate(heights, total, y, self.prioritize_tip);
                 break;
             }
             next = next.relative(self.direction);
         }
         let mut pos = origin;
-        for (layer, &count) in self.layers.iter().zip(&heights) {
+        for (layer, &count) in self.layers.iter().zip(heights.iter()) {
             for _ in 0..count {
                 let state = layer.provider.get_state(ctx.level, ctx.random, pos);
                 ctx.level.set_block(pos, state, 2);

@@ -71,7 +71,7 @@ impl BoundingBox {
 }
 
 /// `BitSetDiscreteVoxelShape`: one bit per block of a box.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct VoxelShape {
     size: [usize; 3],
     bits: Vec<u64>,
@@ -80,11 +80,18 @@ pub struct VoxelShape {
 impl VoxelShape {
     /// An empty shape of the given size.
     pub fn new(size: [usize; 3]) -> Self {
+        let mut shape = Self::default();
+        shape.reset(size);
+        shape
+    }
+
+    /// Resets this shape to an empty box of `size`, reusing its backing word buffer.
+    pub fn reset(&mut self, size: [usize; 3]) {
         let count = size[0] * size[1] * size[2];
-        Self {
-            size,
-            bits: vec![0; count.div_ceil(64)],
-        }
+        self.size = size;
+        let words = count.div_ceil(64);
+        self.bits.clear();
+        self.bits.resize(words, 0);
     }
 
     #[inline]
@@ -172,7 +179,40 @@ pub fn update_leaves(
     decorations: &JavaHashSet,
     roots: &JavaHashSet,
 ) -> VoxelShape {
-    let mut shape = VoxelShape::new(bounds.spans());
+    let mut shape = VoxelShape::default();
+    let mut to_check = Vec::new();
+    let mut next = Vec::new();
+    update_leaves_into(
+        level,
+        blocks,
+        bounds,
+        logs,
+        decorations,
+        roots,
+        &mut shape,
+        &mut to_check,
+        &mut next,
+    );
+    shape
+}
+
+/// [`update_leaves`] reusing caller-provided `shape` and BFS queue buffers.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses caller-owned scratch buffers without wrapping structs"
+)]
+pub fn update_leaves_into(
+    level: &mut WorldGenRegion<'_>,
+    blocks: &TreeBlocks,
+    bounds: &BoundingBox,
+    logs: &JavaHashSet,
+    decorations: &JavaHashSet,
+    roots: &JavaHashSet,
+    shape: &mut VoxelShape,
+    to_check: &mut Vec<BlockPos>,
+    next: &mut Vec<BlockPos>,
+) {
+    shape.reset(bounds.spans());
     let local = |pos: BlockPos| bounds.local(pos);
     for pos in logs.iter().chain(decorations.iter()).chain(roots.iter()) {
         let (x, y, z) = local(pos);
@@ -180,12 +220,13 @@ pub fn update_leaves(
     }
     // A breadth-first walk from the logs: each leaf block gets the distance of the level that
     // reaches it first. Like Vanilla's `LongArrayList`s, both levels are stacks.
-    let mut to_check: Vec<BlockPos> = logs.iter().collect();
-    let mut next: Vec<BlockPos> = Vec::new();
+    to_check.clear();
+    to_check.extend(logs.iter());
+    next.clear();
     let mut distance = 0;
     while !to_check.is_empty() || !next.is_empty() {
         if to_check.is_empty() {
-            to_check.append(&mut next);
+            to_check.append(next);
             distance += 1;
         }
         let Some(pos) = to_check.pop() else {
@@ -215,7 +256,6 @@ pub fn update_leaves(
             }
         }
     }
-    shape
 }
 
 /// `StructureTemplate.updateShapeAtEdge(level, updateMode, shape, x, y, z)`: updates the shapes

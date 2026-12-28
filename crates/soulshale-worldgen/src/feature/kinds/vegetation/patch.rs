@@ -38,6 +38,43 @@ fn chance_field(json: &Value, name: &str) -> Result<f32, Error> {
     super::unit_float(float_field(json, name)?, name)
 }
 
+#[derive(Default)]
+struct PatchScratch {
+    surface: JavaHashSet,
+    water_surface: JavaHashSet,
+}
+
+thread_local! {
+    static PATCH_SCRATCH: std::cell::RefCell<Vec<PatchScratch>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PatchScratchGuard(PatchScratch);
+
+impl PatchScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut s = PATCH_SCRATCH
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        s.surface.clear_for_reuse();
+        s.water_surface.clear_for_reuse();
+        Self(s)
+    }
+}
+
+impl Drop for PatchScratchGuard {
+    fn drop(&mut self) {
+        let scratch = std::mem::take(&mut self.0);
+        let _ = PATCH_SCRATCH.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(scratch);
+            }
+        });
+    }
+}
+
 impl PatchConfig {
     fn parse(json: &Value, parser: &mut FeatureParser<'_>) -> Result<Self, Error> {
         let surface = match field(json, "surface")?.as_str() {
@@ -67,16 +104,17 @@ impl PatchConfig {
 
     /// `VegetationPatchFeature.placeGroundPatch`: the ground positions placed, as Vanilla's
     /// `HashSet`.
-    fn place_ground_patch(
+    fn place_ground_patch_into(
         &self,
         ctx: &mut FeatureContext<'_, '_>,
         origin: BlockPos,
         x_radius: i32,
         z_radius: i32,
-    ) -> JavaHashSet {
+        surface: &mut JavaHashSet,
+    ) {
         let inwards = self.surface;
         let outwards = inwards.opposite();
-        let mut surface = JavaHashSet::new();
+        surface.clear_for_reuse();
         for dx in -x_radius..=x_radius {
             let is_x_edge = dx == -x_radius || dx == x_radius;
             for dz in -z_radius..=z_radius {
@@ -118,7 +156,6 @@ impl PatchConfig {
                 }
             }
         }
-        surface
     }
 
     /// `VegetationPatchFeature.placeGround`.
@@ -189,11 +226,12 @@ impl FeatureType for VegetationPatchFeature {
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
         let config = &self.config;
         let (x_radius, z_radius) = config.sample_radii(ctx);
-        let surface = config.place_ground_patch(ctx, origin, x_radius, z_radius);
-        config.distribute_vegetation(ctx, &surface, |ctx, pos| {
+        let mut scratch = PatchScratchGuard::take();
+        config.place_ground_patch_into(ctx, origin, x_radius, z_radius, &mut scratch.0.surface);
+        config.distribute_vegetation(ctx, &scratch.0.surface, |ctx, pos| {
             config.place_vegetation(ctx, pos);
         });
-        !surface.is_empty()
+        !scratch.0.surface.is_empty()
     }
 }
 
@@ -214,28 +252,38 @@ impl FeatureType for WaterloggedVegetationPatchFeature {
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
         let config = &self.config;
         let (x_radius, z_radius) = config.sample_radii(ctx);
-        let surface = self.place_ground_patch(ctx, origin, x_radius, z_radius);
-        config.distribute_vegetation(ctx, &surface, |ctx, pos| {
+        let mut scratch = PatchScratchGuard::take();
+        let s = &mut scratch.0;
+        self.place_ground_patch_into(
+            ctx,
+            origin,
+            x_radius,
+            z_radius,
+            &mut s.surface,
+            &mut s.water_surface,
+        );
+        config.distribute_vegetation(ctx, &s.water_surface, |ctx, pos| {
             self.place_vegetation(ctx, pos);
         });
-        !surface.is_empty()
+        !s.water_surface.is_empty()
     }
 }
 
 impl WaterloggedVegetationPatchFeature {
     /// `WaterloggedVegetationPatchFeature.placeGroundPatch`: the ground positions that are not
     /// exposed, now water.
-    fn place_ground_patch(
+    fn place_ground_patch_into(
         &self,
         ctx: &mut FeatureContext<'_, '_>,
         origin: BlockPos,
         x_radius: i32,
         z_radius: i32,
-    ) -> JavaHashSet {
-        let surface = self
-            .config
-            .place_ground_patch(ctx, origin, x_radius, z_radius);
-        let mut water_surface = JavaHashSet::new();
+        surface: &mut JavaHashSet,
+        water_surface: &mut JavaHashSet,
+    ) {
+        self.config
+            .place_ground_patch_into(ctx, origin, x_radius, z_radius, surface);
+        water_surface.clear_for_reuse();
         for pos in surface.iter() {
             if !is_exposed(ctx, pos) {
                 water_surface.insert(pos);
@@ -245,7 +293,6 @@ impl WaterloggedVegetationPatchFeature {
         for pos in water_surface.iter() {
             ctx.level.set_block(pos, water, 2);
         }
-        water_surface
     }
 
     /// `WaterloggedVegetationPatchFeature.placeVegetation`.

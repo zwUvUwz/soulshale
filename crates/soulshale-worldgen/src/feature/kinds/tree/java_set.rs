@@ -54,6 +54,8 @@ struct Node {
 pub struct JavaHashSet {
     /// First node of each bucket (`HashMap.table`); empty until the first insertion.
     heads: Vec<u32>,
+    /// Scratch buffer swapped with `heads` during `resize` so reuse allocates nothing.
+    old_heads: Vec<u32>,
     /// Node storage; removed nodes are never reused.
     nodes: Vec<Node>,
     len: usize,
@@ -88,6 +90,16 @@ impl JavaHashSet {
     /// An empty set (`new HashSet<>()`).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Empties the set while retaining backing allocations so subsequent insertions reproduce
+    /// Java's exact initial-capacity growth and iteration order without heap churn.
+    pub fn clear_for_reuse(&mut self) {
+        self.heads.clear();
+        self.nodes.clear();
+        self.len = 0;
+        self.threshold = 0;
+        self.first_bucket = 0;
     }
 
     /// Number of positions.
@@ -237,9 +249,16 @@ impl JavaHashSet {
 
     /// `new ObjectArrayList<>(set)` sorted stably by Y, as `TreeDecorator.Context` does.
     pub fn to_sorted_by_y(&self) -> Vec<BlockPos> {
-        let mut list: Vec<BlockPos> = self.iter().collect();
-        list.sort_by_key(|p| p.y);
+        let mut list = Vec::with_capacity(self.len);
+        self.to_sorted_by_y_into(&mut list);
         list
+    }
+
+    /// [`Self::to_sorted_by_y`] into a caller-provided reusable buffer.
+    pub fn to_sorted_by_y_into(&self, out: &mut Vec<BlockPos>) {
+        out.clear();
+        out.extend(self.iter());
+        out.sort_by_key(|p| p.y);
     }
 
     /// `HashMap.resize()`: doubles the table (16 initially); chains split into a low and a high
@@ -252,9 +271,16 @@ impl JavaHashSet {
             old_capacity * 2
         };
         self.threshold = capacity / 4 * 3;
-        let old = std::mem::replace(&mut self.heads, vec![NONE; capacity]);
         self.first_bucket = 0;
-        for (j, &head) in old.iter().enumerate() {
+        if old_capacity == 0 {
+            self.heads.resize(capacity, NONE);
+            return;
+        }
+        std::mem::swap(&mut self.heads, &mut self.old_heads);
+        self.heads.clear();
+        self.heads.resize(capacity, NONE);
+        for j in 0..old_capacity {
+            let head = self.old_heads[j];
             if head == NONE {
                 continue;
             }

@@ -144,15 +144,69 @@ impl FeatureType for TreeFeature {
     }
 }
 
+#[derive(Default)]
+struct TreeScratch {
+    roots: JavaHashSet,
+    trunks: JavaHashSet,
+    foliage: JavaHashSet,
+    decorations: JavaHashSet,
+    trunks_sorted: Vec<BlockPos>,
+    foliage_sorted: Vec<BlockPos>,
+    roots_sorted: Vec<BlockPos>,
+    shape: leaves::VoxelShape,
+    to_check: Vec<BlockPos>,
+    next: Vec<BlockPos>,
+}
+
+thread_local! {
+    static TREE_SCRATCH: std::cell::RefCell<Vec<TreeScratch>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct TreeScratchGuard(TreeScratch);
+
+impl TreeScratchGuard {
+    #[inline]
+    fn take() -> Self {
+        let mut s = TREE_SCRATCH
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        s.roots.clear_for_reuse();
+        s.trunks.clear_for_reuse();
+        s.foliage.clear_for_reuse();
+        s.decorations.clear_for_reuse();
+        s.trunks_sorted.clear();
+        s.foliage_sorted.clear();
+        s.roots_sorted.clear();
+        s.to_check.clear();
+        s.next.clear();
+        Self(s)
+    }
+}
+
+impl Drop for TreeScratchGuard {
+    fn drop(&mut self) {
+        let scratch = std::mem::take(&mut self.0);
+        // Ignore errors during thread teardown.
+        let _ = TREE_SCRATCH.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(scratch);
+            }
+        });
+    }
+}
+
 impl Tree {
     /// `TreeFeature.place`.
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
+        let mut scratch = TreeScratchGuard::take();
         let mut writer = TreeWriter {
             ctx: &mut *ctx,
             tree: self,
-            roots: JavaHashSet::new(),
-            trunks: JavaHashSet::new(),
-            foliage: JavaHashSet::new(),
+            roots: std::mem::take(&mut scratch.0.roots),
+            trunks: std::mem::take(&mut scratch.0.trunks),
+            foliage: std::mem::take(&mut scratch.0.foliage),
         };
         let result = self.do_place(&mut writer, origin);
         let TreeWriter {
@@ -161,45 +215,63 @@ impl Tree {
             foliage,
             ..
         } = writer;
-        if !result || (trunks.is_empty() && foliage.is_empty()) {
+        scratch.0.roots = roots;
+        scratch.0.trunks = trunks;
+        scratch.0.foliage = foliage;
+        if !result || (scratch.0.trunks.is_empty() && scratch.0.foliage.is_empty()) {
             return false;
         }
-        let mut decorations = JavaHashSet::new();
+        let s = &mut scratch.0;
         if !self.decorators.is_empty() {
+            s.trunks.to_sorted_by_y_into(&mut s.trunks_sorted);
+            s.foliage.to_sorted_by_y_into(&mut s.foliage_sorted);
+            s.roots.to_sorted_by_y_into(&mut s.roots_sorted);
             let mut context = DecoratorContext::new(
                 ctx,
                 &self.blocks,
-                trunks.to_sorted_by_y(),
-                foliage.to_sorted_by_y(),
-                roots.to_sorted_by_y(),
-                Some(&mut decorations),
+                std::mem::take(&mut s.trunks_sorted),
+                std::mem::take(&mut s.foliage_sorted),
+                std::mem::take(&mut s.roots_sorted),
+                Some(&mut s.decorations),
             );
             for decorator in &self.decorators {
                 decorator.place(&mut context);
             }
+            let DecoratorContext {
+                logs,
+                leaves,
+                roots,
+                ..
+            } = context;
+            s.trunks_sorted = logs;
+            s.foliage_sorted = leaves;
+            s.roots_sorted = roots;
         }
         let Some(bounds) = leaves::BoundingBox::encapsulating(
-            roots
+            s.roots
                 .iter()
-                .chain(trunks.iter())
-                .chain(foliage.iter())
-                .chain(decorations.iter()),
+                .chain(s.trunks.iter())
+                .chain(s.foliage.iter())
+                .chain(s.decorations.iter()),
         ) else {
             return false;
         };
-        let mut shape = leaves::update_leaves(
+        leaves::update_leaves_into(
             ctx.level,
             &self.blocks,
             &bounds,
-            &trunks,
-            &decorations,
-            &roots,
+            &s.trunks,
+            &s.decorations,
+            &s.roots,
+            &mut s.shape,
+            &mut s.to_check,
+            &mut s.next,
         );
-        for pos in foliage.iter() {
+        for pos in s.foliage.iter() {
             let (x, y, z) = bounds.local(pos);
-            shape.fill(x, y, z);
+            s.shape.fill(x, y, z);
         }
-        leaves::update_shape_at_edge(ctx.level, flags::ALL, &shape, bounds.min());
+        leaves::update_shape_at_edge(ctx.level, flags::ALL, &s.shape, bounds.min());
         true
     }
 

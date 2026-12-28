@@ -557,6 +557,9 @@ pub struct ParsedFeatures {
     pub biome_steps: Vec<Vec<Vec<PlacedFeatureId>>>,
     /// Placed features per biome id (`BiomeGenerationSettings.hasFeature`, for the biome filter).
     pub biome_feature_sets: Vec<FxHashSet<PlacedFeatureId>>,
+    /// Flat bitset mirror of `biome_feature_sets` (`biome_id * biome_feature_words + word`).
+    pub(crate) biome_feature_words: usize,
+    pub(crate) biome_feature_bits: Box<[u64]>,
 }
 
 /// The per-dimension data the features stage reads besides the region.
@@ -914,15 +917,49 @@ impl ParsedFeatures {
                     .map_err(|e| Error::new(format!("template pool {}: {e}", entry.id)))?;
             }
         }
-        let biome_feature_sets = biome_steps
+        let registry = parser.finish();
+        let biome_feature_sets: Vec<FxHashSet<PlacedFeatureId>> = biome_steps
             .iter()
             .map(|steps| steps.iter().flatten().copied().collect())
             .collect();
+        let biome_feature_words = registry.placed_len().div_ceil(64);
+        let mut biome_feature_bits = vec![0u64; biome_feature_sets.len() * biome_feature_words];
+        if biome_feature_words > 0 {
+            for (bi, set) in biome_feature_sets.iter().enumerate() {
+                let row = bi * biome_feature_words;
+                for &id in set {
+                    let fi = id.0 as usize;
+                    biome_feature_bits[row + (fi >> 6)] |= 1u64 << (fi & 63);
+                }
+            }
+        }
         Ok(Self {
-            registry: parser.finish(),
+            registry,
             biome_steps,
             biome_feature_sets,
+            biome_feature_words,
+            biome_feature_bits: biome_feature_bits.into_boxed_slice(),
         })
+    }
+
+    /// O(1) check whether `biome` contains `feature` (equivalent to `biome_feature_sets[biome].contains(&feature)`).
+    #[inline]
+    pub fn biome_has_feature(&self, biome: BiomeId, feature: PlacedFeatureId) -> bool {
+        let bi = usize::from(biome);
+        let fi = feature.0 as usize;
+        if self.biome_feature_words > 0 {
+            let word = fi >> 6;
+            if word < self.biome_feature_words {
+                return self
+                    .biome_feature_bits
+                    .get(bi * self.biome_feature_words + word)
+                    .is_some_and(|w| (w & (1u64 << (fi & 63))) != 0);
+            }
+            return false;
+        }
+        self.biome_feature_sets
+            .get(bi)
+            .is_some_and(|set| set.contains(&feature))
     }
 
     /// Features of `registry` that no biome has, for placing them by their id.
