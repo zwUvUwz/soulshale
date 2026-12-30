@@ -19,8 +19,9 @@ impl Chunks {
                 self.fluid_ticks.pack(pos, self.game_time),
             )
         };
+        let stripped = overlay::strip_overlay_if_present(chunk, holder.overlay.as_deref());
         Some(CheckpointChunk {
-            chunk: Arc::clone(chunk),
+            chunk: stripped,
             block_ticks,
             fluid_ticks,
             inhabited_time: chunk.inhabited_time.saturating_add(holder.inhabited),

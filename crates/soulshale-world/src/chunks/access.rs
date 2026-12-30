@@ -216,6 +216,15 @@ impl Chunks {
             carry.keep(chunk_pos, pos.y >> 4, section);
         }
         let old = old?;
+        // Player-Owned Guard: a normal block mutation owns this coordinate permanently.
+        if let Some(ov) = holder.overlay.as_deref_mut()
+            && let Some(section_idx) = usize::try_from((pos.y >> 4) - chunk.min_section()).ok()
+        {
+            ov.forget_block(section_idx, overlay::block_index(x, pos.y, z));
+            if ov.is_empty() {
+                holder.overlay = None;
+            }
+        }
         holder.touch(chunk_pos, &mut self.changed);
         self.block_changes.push(pos);
         if self.slots.light.changes_light(old, state) {
@@ -245,6 +254,20 @@ impl Chunks {
             return Some(0);
         }
         let holder = self.holders.map_mut().get_mut(&pos)?;
+        let section_idx = usize::try_from(section.y - holder.chunk.as_ref()?.chunk.min_section())
+            .ok()
+            .filter(|&i| i < holder.chunk.as_ref().map_or(0, |c| c.chunk.section_count()));
+        // Player-Owned Guard: forget any overlay entries overwritten by this normal batch write.
+        if let Some(section_idx) = section_idx
+            && let Some(ov) = holder.overlay.as_deref_mut()
+        {
+            for (entry, _, _) in write.changes() {
+                ov.forget_block(section_idx, entry as u16);
+            }
+            if ov.is_empty() {
+                holder.overlay = None;
+            }
+        }
         Arc::make_mut(holder.chunk.as_mut()?)
             .chunk
             .apply_section(write);

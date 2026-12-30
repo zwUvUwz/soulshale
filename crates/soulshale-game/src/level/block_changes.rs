@@ -245,6 +245,52 @@ impl Level {
         Some(count)
     }
 
+    /// Overlay variant of [`Self::set_section_blocks`]: applies block changes to the chunk's
+    /// RAM-only `ChunkOverlay` without marking the chunk dirty on disk, while still updating
+    /// light, heightmaps, and broadcasting section updates to clients viewing the chunk.
+    pub fn set_section_blocks_overlay(
+        &mut self,
+        chunk: ChunkPos,
+        section_y: i32,
+        new: impl FnMut(usize) -> Option<u16>,
+    ) -> Option<usize> {
+        let section = SectionPos::new(chunk.x, section_y, chunk.z);
+        let mut write = SectionWrite::default();
+        let count = self
+            .chunks
+            .set_section_blocks_overlay(section, new, &mut write)?;
+        if count == 0 {
+            return Some(0);
+        }
+        let sent = self.output.changed.entry(section).or_default();
+        if write.is_bulk() {
+            sent.insert_all(section, write.changed());
+        } else {
+            for pos in write.changed().positions(section) {
+                sent.insert(pos);
+            }
+        }
+        Some(count)
+    }
+
+    /// Restores every remaining entry in the chunk's `ChunkOverlay` back to its original base
+    /// blocks and biomes in RAM without marking the chunk dirty on disk, queueing client block
+    /// updates for all restored blocks. Returns `(biomes_changed, blocks_restored)`.
+    pub fn clear_chunk_overlay(&mut self, chunk: ChunkPos) -> Option<(bool, usize)> {
+        let (masks, biomes_changed, restored_blocks) = self.chunks.clear_overlay(chunk)?;
+        for (section, mask) in masks {
+            let sent = self.output.changed.entry(section).or_default();
+            if mask.count() >= 256 {
+                sent.insert_all(section, &mask);
+            } else {
+                for pos in mask.positions(section) {
+                    sent.insert(pos);
+                }
+            }
+        }
+        Some((biomes_changed, restored_blocks))
+    }
+
     /// Whether a block of `section` may have a block entity or be a point of interest (always
     /// for a section without a palette).
     fn may_have_attached(&self, section: SectionPos) -> bool {

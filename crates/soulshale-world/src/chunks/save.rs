@@ -7,7 +7,7 @@ use soulshale_base::ChunkPos;
 use soulshale_chunk::ProtoChunk;
 use soulshale_chunk::slots::ChunkStatus;
 
-use super::{Chunks, Saving, Snapshot, system};
+use super::{Chunks, Saving, Snapshot, overlay, system};
 
 impl Chunks {
     /// What is not on disk yet: chunks changed since the last save round started, chunks of
@@ -224,8 +224,9 @@ impl Chunks {
             }
             chunk.last_update = self.game_time;
         }
+        let snapshot_chunk = overlay::strip_overlay_if_present(chunk, holder.overlay.as_deref());
         Some(Snapshot {
-            chunk: Arc::clone(chunk),
+            chunk: snapshot_chunk,
             blocks,
             entities,
             poi,

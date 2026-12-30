@@ -35,6 +35,14 @@ decl! {
             /// what the old data held is gone, not dropped. A compound without a position inside
             /// the chunk is [`status::INVALID_ARGUMENT`], nothing is written then.
             REPLACE_BLOCK_ENTITIES = 4,
+            /// Writes blocks and biomes into the chunk's RAM-only overlay layer (`ChunkOverlay`),
+            /// recording original base states (first-write-wins) without marking the chunk
+            /// unsaved on disk.
+            OVERLAY = 8,
+            /// Restores every remaining overlay block and biome of the chunk back to its original
+            /// base state in RAM and clears `ChunkOverlay`, without marking the chunk unsaved on
+            /// disk.
+            CLEAR_OVERLAY = 16,
         }
         /// Since 1.4. Limits of the chunks interface.
         pub mod chunk_limits: u32 {

@@ -49,6 +49,11 @@ pub fn biome_precipitation(level: &Level, biome_pos: BlockPos, pos: BlockPos) ->
 /// rains, snow layers grow in cold biomes and blocks below the surface get the precipitation
 /// (`handlePrecipitation`: cauldrons fill).
 pub fn tick_precipitation(level: &mut Level, pos: BlockPos) {
+    // Skip vanilla random snow/ice placement on chunks with an active biome overlay so
+    // random ticks never produce uneven blotches or dirty `<world>/` on disk.
+    if level.chunks.has_biome_overlay(pos.chunk()) {
+        return;
+    }
     let top = BlockPos::new(
         pos.x,
         level.heightmap_y(HeightmapKind::MotionBlocking, pos),

@@ -376,7 +376,11 @@ const BLOCK_ENTITIES: &str = "block_entities";
 /// `data` comes from a plugin call: its pointers are valid for the call.
 unsafe fn sections<'a>(data: &ChunkData) -> crate::api::Result<&'a mut [ChunkSection]> {
     use crate::api::Error;
-    let known = batch_flag::LOAD | batch_flag::UPDATE | batch_flag::REPLACE_BLOCK_ENTITIES;
+    let known = batch_flag::LOAD
+        | batch_flag::UPDATE
+        | batch_flag::REPLACE_BLOCK_ENTITIES
+        | batch_flag::OVERLAY
+        | batch_flag::CLEAR_OVERLAY;
     if (data.size as usize) < size_of::<ChunkData>()
         || data.flags & !known != 0
         || data.sections.len > MAX_SECTIONS
@@ -508,6 +512,8 @@ pub unsafe fn write_batch(
         load: data.flags & batch_flag::LOAD != 0,
         update: data.flags & batch_flag::UPDATE != 0,
         replace_block_entities: data.flags & batch_flag::REPLACE_BLOCK_ENTITIES != 0,
+        overlay: data.flags & batch_flag::OVERLAY != 0,
+        clear_overlay: data.flags & batch_flag::CLEAR_OVERLAY != 0,
         sections: Vec::with_capacity(sections.len()),
         block_entities: Vec::new(),
     };
@@ -823,6 +829,12 @@ pub struct ChunkWrite<'a> {
     /// The block entity data replaces what is there instead of merging into it
     /// ([`soulshale_abi::chunks::batch_flag::REPLACE_BLOCK_ENTITIES`]).
     pub replace_block_entities: bool,
+    /// Write blocks and biomes into the chunk's RAM-only `ChunkOverlay`
+    /// ([`soulshale_abi::chunks::batch_flag::OVERLAY`]).
+    pub overlay: bool,
+    /// Restore and clear the chunk's RAM-only `ChunkOverlay`
+    /// ([`soulshale_abi::chunks::batch_flag::CLEAR_OVERLAY`]).
+    pub clear_overlay: bool,
     /// Block entity data written after the blocks, with absolute `x`, `y`, `z`.
     pub block_entities: Vec<soulshale_nbt::Compound>,
 }

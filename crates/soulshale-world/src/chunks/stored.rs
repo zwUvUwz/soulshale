@@ -361,6 +361,11 @@ impl Chunks {
             if holder.unsaved()
                 && let Some(mut chunk) = holder.chunk.take()
             {
+                if let Some(ov) = holder.overlay.take()
+                    && !ov.is_empty()
+                {
+                    chunk = ov.strip_chunk(&chunk);
+                }
                 // Storage sees packed blocks only.
                 if chunk.chunk.is_dense() {
                     Arc::make_mut(&mut chunk).chunk.pack_blocks();

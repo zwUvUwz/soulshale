@@ -165,6 +165,11 @@ fn options_become_flags() {
         flags(ChunkWrite::new().replace_block_entities()),
         batch_flag::REPLACE_BLOCK_ENTITIES
     );
+    assert_eq!(flags(ChunkWrite::new().overlay()), batch_flag::OVERLAY);
+    assert_eq!(
+        flags(ChunkWrite::new().clear_overlay()),
+        batch_flag::CLEAR_OVERLAY
+    );
 }
 
 /// More sections than the records on the stack, each with what it has.

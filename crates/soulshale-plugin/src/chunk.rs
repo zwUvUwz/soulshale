@@ -182,6 +182,21 @@ impl<'a> ChunkWrite<'a> {
         self.source = Some(source);
         self
     }
+
+    /// Writes blocks and biomes into the chunk's RAM-only overlay layer (`ChunkOverlay`),
+    /// recording original base states (first-write-wins) without marking the chunk unsaved
+    /// on disk.
+    #[must_use]
+    pub const fn overlay(self) -> ChunkWrite<'a> {
+        self.with(batch_flag::OVERLAY)
+    }
+
+    /// Restores every remaining overlay block and biome of the chunk back to its original
+    /// base state in RAM and clears `ChunkOverlay`, without marking the chunk unsaved on disk.
+    #[must_use]
+    pub const fn clear_overlay(self) -> ChunkWrite<'a> {
+        self.with(batch_flag::CLEAR_OVERLAY)
+    }
 }
 
 /// The biomes of a section, as numbers of this server run (see the [module](self)); in writes
@@ -756,6 +771,35 @@ impl WorldMut<'_> {
                 }
             }
         })
+    }
+
+    /// Restores every remaining overlay block and biome of the loaded chunk `(x, z)` back to
+    /// its original base state in RAM and clears `ChunkOverlay`, without marking the chunk
+    /// unsaved on disk; returns how many blocks changed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotLoaded`] for a chunk that is not loaded, [`ErrorCode::WrongOwner`] in a
+    /// read-only context.
+    pub fn clear_chunk_overlay(&self, x: i32, z: i32) -> Result<u32> {
+        let mut data = batch(x, z, &mut []);
+        data.flags = batch_flag::CLEAR_OVERLAY;
+        // SAFETY: `batch` built an empty section list with valid pointers for the call.
+        unsafe { raw::chunks::write(self.ctx, self.world, &mut data) }?;
+        Ok(data.changed)
+    }
+
+    /// The positions `(x, z)` of all currently loaded (full) chunks of this world.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "each half of Vanilla's packed ChunkPos.toLong is one i32 coordinate"
+    )]
+    pub fn loaded_chunks(&self) -> Result<Vec<(i32, i32)>> {
+        let packed = raw::values(|out| raw::chunks::loaded(self.ctx, self.world, out))?;
+        Ok(packed
+            .into_iter()
+            .map(|p| (p as i32, (p >> 32) as i32))
+            .collect())
     }
 
     /// Runs the game's updates for blocks of a chunk that are already there, for example after

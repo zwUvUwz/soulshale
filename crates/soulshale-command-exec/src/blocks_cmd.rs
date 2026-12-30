@@ -723,6 +723,7 @@ pub fn fill_biome_box(
     let mut changed = Vec::new();
     for pos in chunks {
         let before = count;
+        let mut changed_sections = Vec::new();
         level.chunks.modify_chunk(pos, |proto| {
             // `ChunkAccess.fillBiomes`: every section is built again (`BiomeResolver.fillSection`:
             // `recreate()`, then every block in Y, Z, X order).
@@ -733,6 +734,7 @@ pub fn fill_biome_box(
                 let biomes = chunk.biomes_mut(index);
                 let old = std::mem::replace(biomes, PalettedContainer::new(0));
                 *biomes = PalettedContainer::new(old.first_palette_value());
+                let mut section_changed = false;
                 for y in 0..16u32 {
                     for z in 0..16u32 {
                         for x in 0..16u32 {
@@ -745,6 +747,7 @@ pub fn fill_biome_box(
                             let value = if inside(at.0, at.1, at.2) && accepted(current) {
                                 if current != biome {
                                     count = count.saturating_add(1);
+                                    section_changed = true;
                                 }
                                 biome
                             } else {
@@ -754,8 +757,15 @@ pub fn fill_biome_box(
                         }
                     }
                 }
+                if section_changed {
+                    changed_sections.push(index);
+                }
             }
         });
+        if !changed_sections.is_empty() {
+            // Player-Owned Guard: normal biome edits own those sections permanently.
+            level.chunks.forget_overlay_biomes(pos, &changed_sections);
+        }
         if count != before {
             changed.push(pos);
         }

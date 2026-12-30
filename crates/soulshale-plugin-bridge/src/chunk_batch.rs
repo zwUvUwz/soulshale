@@ -314,7 +314,7 @@ pub(super) fn write_chunk<W: ReportsEdits>(
     write: &ChunkWrite<'_>,
     source: &EditSource<'_>,
 ) -> Result<u32> {
-    let reports = w.reports_edits();
+    let reports = w.reports_edits() && !(write.overlay || write.clear_overlay);
     let level = level(w)?;
     let biome_count = level.climate().map_or(0, |c| c.biomes.all().len());
     if !reports {
@@ -442,6 +442,21 @@ fn apply_write(
 ) -> Result<u32> {
     let pos = target.pos;
     let mut changed = 0usize;
+    let mut clear_biomes_changed = false;
+    if write.clear_overlay {
+        let (biomes_changed, restored) = level
+            .clear_chunk_overlay(pos)
+            .ok_or(status::NOT_LOADED)?;
+        changed += restored;
+        clear_biomes_changed = biomes_changed;
+        *any |= biomes_changed || restored > 0;
+        if !write.overlay && write.sections.is_empty() && write.block_entities.is_empty() {
+            if clear_biomes_changed {
+                soulshale_command_exec::resend_biomes(level, &[pos]);
+            }
+            return Ok(u32::try_from(changed).unwrap_or(u32::MAX));
+        }
+    }
     for section in &write.sections {
         let Some(ids) = section.indices else {
             continue;
@@ -451,7 +466,12 @@ fn apply_write(
             let s = palette[usize::from(ids[i])];
             (s != block_state::NONE).then_some(s as u16)
         };
-        if write.update {
+        if write.overlay {
+            changed += level
+                .set_section_blocks_overlay(pos, section.y, state)
+                .ok_or(status::NOT_LOADED)?;
+            *any |= changed > 0;
+        } else if write.update {
             for i in 0..4096 {
                 let Some(s) = state(i) else {
                     continue;
@@ -473,38 +493,72 @@ fn apply_write(
             *any |= changed > 0;
         }
     }
+    let mut resend_biome_pkt = clear_biomes_changed;
     if write.sections.iter().any(|s| s.biomes.is_some()) {
-        let biomes_changed = level
-            .chunks
-            .modify_chunk(pos, |proto| {
-                let mut any = false;
-                for (section, &index) in write.sections.iter().zip(&target.indices) {
-                    let Some(biomes) = section.biomes else {
-                        continue;
-                    };
-                    let blocks = proto.chunk.biomes_mut(index);
-                    if biomes.len() == 4096 {
-                        for (i, &b) in biomes.iter().enumerate() {
-                            if b != u32::MAX {
-                                let at = ((i & 15) as u32, (i >> 8) as u32, ((i >> 4) & 15) as u32);
-                                any |= blocks.set_at(at.0, at.1, at.2, b as u16) != b as u16;
+        let biomes_changed = if write.overlay {
+            let updates: Vec<(usize, &[u32])> = write
+                .sections
+                .iter()
+                .zip(&target.indices)
+                .filter_map(|(s, &index)| s.biomes.map(|b| (index, b)))
+                .collect();
+            level
+                .chunks
+                .set_section_biomes_overlay(pos, &updates)
+                .ok_or(status::NOT_LOADED)?
+        } else {
+            let mut changed_sections = Vec::new();
+            let any_changed = level
+                .chunks
+                .modify_chunk(pos, |proto| {
+                    let mut any = false;
+                    for (section, &index) in write.sections.iter().zip(&target.indices) {
+                        let Some(biomes) = section.biomes else {
+                            continue;
+                        };
+                        let blocks = proto.chunk.biomes_mut(index);
+                        let mut section_changed = false;
+                        if biomes.len() == 4096 {
+                            for (i, &b) in biomes.iter().enumerate() {
+                                if b != u32::MAX {
+                                    let at = (
+                                        (i & 15) as u32,
+                                        (i >> 8) as u32,
+                                        ((i >> 4) & 15) as u32,
+                                    );
+                                    if blocks.set_at(at.0, at.1, at.2, b as u16) != b as u16 {
+                                        section_changed = true;
+                                    }
+                                }
                             }
+                        } else {
+                            let mut cells = [None; 64];
+                            for (cell, &b) in cells.iter_mut().zip(biomes) {
+                                *cell = (b != u32::MAX).then_some(b as u16);
+                            }
+                            section_changed = blocks.set_cells(&cells);
                         }
-                        continue;
+                        if section_changed {
+                            any = true;
+                            changed_sections.push(index);
+                        }
                     }
-                    let mut cells = [None; 64];
-                    for (cell, &b) in cells.iter_mut().zip(biomes) {
-                        *cell = (b != u32::MAX).then_some(b as u16);
-                    }
-                    any |= blocks.set_cells(&cells);
-                }
-                any
-            })
-            .ok_or(status::NOT_LOADED)?;
+                    any
+                })
+                .ok_or(status::NOT_LOADED)?;
+            if !changed_sections.is_empty() {
+                // Player-Owned Guard: normal biome writes own those sections permanently.
+                level.chunks.forget_overlay_biomes(pos, &changed_sections);
+            }
+            any_changed
+        };
         if biomes_changed {
             *any = true;
-            soulshale_command_exec::resend_biomes(level, &[pos]);
+            resend_biome_pkt = true;
         }
+    }
+    if resend_biome_pkt {
+        soulshale_command_exec::resend_biomes(level, &[pos]);
     }
     for nbt in &write.block_entities {
         let Some(at) = position(nbt).filter(|p| p.chunk() == pos) else {

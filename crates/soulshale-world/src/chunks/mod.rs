@@ -57,6 +57,9 @@ mod left_out_tests;
 pub mod levels;
 mod light_change;
 mod order;
+mod overlay;
+#[cfg(test)]
+mod overlay_tests;
 mod port;
 mod promote;
 mod random_ticking;
@@ -352,6 +355,10 @@ struct Holder {
     /// then its block entities, ticks and post-processing go live (#499). [`Chunks::promote`]
     /// runs then.
     unpromoted: bool,
+    /// Optional general-purpose RAM-only overlay layer (seasons, weathering, corruption,
+    /// datapack/plugin block & biome overlays). Stripped on snapshot capture so `<world>/` on
+    /// disk stays clean base truth.
+    overlay: Option<Box<overlay::ChunkOverlay>>,
 }
 
 /// Whether saves take a full chunk.
