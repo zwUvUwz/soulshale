@@ -274,7 +274,13 @@ impl Session {
     pub(super) fn client_to_server_handshake(&mut self) {
         self.logged_in();
         self.send(id::PLAY_STATUS, &bp::play_status(status::LOGIN_SUCCESS));
-        self.send(id::RESOURCE_PACKS_INFO, &bp::resource_packs_info());
+        self.send(
+            id::RESOURCE_PACKS_INFO,
+            &bp::resource_packs_info(
+                &self.shared.config.resource_packs,
+                self.shared.config.resource_packs_required,
+            ),
+        );
         self.phase = Phase::Packs;
     }
 

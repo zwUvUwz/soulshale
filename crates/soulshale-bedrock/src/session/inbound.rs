@@ -170,14 +170,8 @@ impl Session {
             (Phase::Handshake, id::CLIENT_TO_SERVER_HANDSHAKE) => {
                 self.client_to_server_handshake();
             }
-            (Phase::Packs, id::RESOURCE_PACK_CLIENT_RESPONSE) => {
-                match bp::read_pack_response(body)? {
-                    0 => self.kick("Resource packs refused"),
-                    1 | 2 => self.send(id::RESOURCE_PACK_STACK, &bp::resource_pack_stack()),
-                    3 => self.connect_java(),
-                    _ => {}
-                }
-            }
+            (Phase::Packs, id::RESOURCE_PACK_CLIENT_RESPONSE) => self.pack_response(body)?,
+            (Phase::Packs, id::RESOURCE_PACK_CHUNK_REQUEST) => self.pack_chunk_request(body)?,
             (Phase::Joining | Phase::Playing, id::REQUEST_CHUNK_RADIUS) => {
                 let requested = bp::read_chunk_radius(body)?;
                 let radius = requested.clamp(2, i32::from(self.shared.config.max_view_distance));
@@ -259,6 +253,78 @@ impl Session {
             }
             // Everything else (emotes, ...) is not translated.
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Handles `ResourcePackClientResponse` (ID 8).
+    fn pack_response(&mut self, body: &[u8]) -> crate::io::Result<()> {
+        let detail = bp::read_pack_response_detail(body)?;
+        match detail.code {
+            0 => self.kick("Resource packs refused"),
+            1 => {
+                let mut matched = 0usize;
+                for req_id in detail.packs {
+                    if let Some(pack) = self
+                        .shared
+                        .config
+                        .resource_packs
+                        .iter()
+                        .find(|p| p.matches_id(&req_id))
+                    {
+                        self.send(
+                            id::RESOURCE_PACK_DATA_INFO,
+                            &bp::resource_pack_data_info(pack),
+                        );
+                        matched = matched.saturating_add(1);
+                    } else {
+                        log::debug!(
+                            "Bedrock client {} requested unknown resource pack {req_id:?}",
+                            self.shown()
+                        );
+                    }
+                }
+                if matched == 0 {
+                    self.send_pack_stack();
+                }
+            }
+            2 => self.send_pack_stack(),
+            3 => self.connect_java(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn send_pack_stack(&mut self) {
+        self.send(
+            id::RESOURCE_PACK_STACK,
+            &bp::resource_pack_stack(
+                &self.shared.config.resource_packs,
+                self.shared.config.resource_packs_required,
+            ),
+        );
+    }
+
+    /// Handles `ResourcePackChunkRequest` (ID 84).
+    fn pack_chunk_request(&mut self, body: &[u8]) -> crate::io::Result<()> {
+        let (pack_id, chunk_index) = bp::read_pack_chunk_request(body)?;
+        if let Some(pack) = self
+            .shared
+            .config
+            .resource_packs
+            .iter()
+            .find(|p| p.matches_id(&pack_id))
+            && let Some((offset, chunk)) = pack.chunk(chunk_index)
+        {
+            self.send(
+                id::RESOURCE_PACK_CHUNK_DATA,
+                &bp::resource_pack_chunk_data(pack.key(), chunk_index, offset, chunk),
+            );
+        } else {
+            log::debug!(
+                "Bedrock client {} requested invalid pack chunk {pack_id:?} #{chunk_index}",
+                self.shown()
+            );
         }
         Ok(())
     }

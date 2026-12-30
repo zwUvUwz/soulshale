@@ -639,7 +639,7 @@ impl NetState {
         let adoption = handed.map(|handed| network.adopt(handed));
         let bedrock = if config.server.bedrock.enabled {
             let start = (ip, listen, bedrock_sockets, signaling);
-            Some(start_bedrock(config, &network, start, trusted, language)?)
+            Some(start_bedrock(config, dir, &network, start, trusted, language)?)
         } else {
             None
         };
@@ -750,6 +750,7 @@ impl NetState {
 /// Starts the Bedrock frontend: each Bedrock player becomes a remote virtual connection.
 fn start_bedrock(
     config: &Config,
+    dir: &Path,
     network: &Network,
     (ip, listen, inherited, java): (
         std::net::IpAddr,
@@ -774,6 +775,36 @@ fn start_bedrock(
         &p.motd,
         u32::try_from(p.max_players).unwrap_or(0),
     ));
+    let resource_packs = {
+        let raw = b.resource_packs_dir.trim();
+        if raw.is_empty() {
+            Arc::default()
+        } else {
+            let packs_path = Path::new(raw);
+            let resolved = if packs_path.is_absolute() {
+                packs_path.to_path_buf()
+            } else {
+                dir.join(packs_path)
+            };
+            match soulshale_bedrock::load_packs_from_dir(&resolved) {
+                Ok(packs) => {
+                    log::info!(
+                        "Bedrock serving {} resource pack(s) from {}",
+                        packs.len(),
+                        resolved.display()
+                    );
+                    Arc::new(packs)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "soulshale.toml bedrock.resource-packs-dir ({}): {e}; serving no Bedrock resource packs",
+                        resolved.display()
+                    );
+                    Arc::default()
+                }
+            }
+        }
+    };
     let bedrock = soulshale_bedrock::BedrockConfig {
         bind,
         online_mode: b.online_mode,
@@ -797,6 +828,8 @@ fn start_bedrock(
             soulshale_config::AttackIndicator::Title => soulshale_bedrock::AttackIndicator::Title,
             soulshale_config::AttackIndicator::Off => soulshale_bedrock::AttackIndicator::Off,
         },
+        resource_packs,
+        resource_packs_required: b.resource_packs_required,
         ..soulshale_bedrock::BedrockConfig::default()
     };
     let frontend = soulshale_bedrock::Frontend::start_inherited(

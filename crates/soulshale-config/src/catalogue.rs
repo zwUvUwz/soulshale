@@ -861,6 +861,13 @@ rules! {
             /// namespace each (Docker macvlan).
             lan_discovery_bind: String = "lan-discovery-bind", Setting, restart = true,
                 vanilla = String::from("0.0.0.0:7551");
+            /// Directory of Bedrock `.mcpack` / `.zip` resource packs served to joining Bedrock
+            /// clients (e.g. `"plugins/Nieko/Geyser-RSP/packs"`). Empty disables pack serving.
+            resource_packs_dir: String = "resource-packs-dir", Setting, restart = true,
+                vanilla = String::new();
+            /// Require Bedrock clients to accept the advertised resource packs before joining.
+            resource_packs_required: bool = "resource-packs-required", Setting, restart = true,
+                vanilla = false;
         }
         /// Play with friends without port forwarding (`/soulshale tunnel`): the server connects
         /// outward to a relay, and players join the address the relay gives it. Off costs

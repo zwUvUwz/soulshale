@@ -52,6 +52,7 @@ mod names;
 mod nbt;
 mod nethernet;
 mod num;
+mod packs;
 mod packets;
 mod png;
 mod properties;
@@ -75,6 +76,7 @@ use soulshale_protocol::types::GameProfile;
 use tokio::sync::mpsc;
 
 pub use forms::{BedrockPlayer, FormHandler, Forms, SendError};
+pub use packs::{ResourcePack, load_packs_from_dir};
 pub use raknet::Limits as RakNetLimits;
 pub use version::Version;
 
@@ -141,6 +143,10 @@ pub struct BedrockConfig {
     pub lan_discovery: Option<SocketAddr>,
     /// Where the attack cooldown shows (`bedrock.attack-indicator`).
     pub attack_indicator: AttackIndicator,
+    /// Bedrock resource packs (`.mcpack` / `.zip`) served to connecting PE clients.
+    pub resource_packs: Arc<Vec<packs::ResourcePack>>,
+    /// Whether connecting Bedrock clients must accept the advertised resource packs.
+    pub resource_packs_required: bool,
 }
 
 /// Where the attack cooldown indicator shows (the Java client draws it at the crosshair).
@@ -183,6 +189,8 @@ impl Default for BedrockConfig {
             log_ips: true,
             lan_discovery: None,
             attack_indicator: AttackIndicator::default(),
+            resource_packs: Arc::default(),
+            resource_packs_required: false,
         }
     }
 }
