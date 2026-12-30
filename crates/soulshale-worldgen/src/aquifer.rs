@@ -408,8 +408,102 @@ impl SurfaceLevelCache {
         lock_briefly(shard)?.get(&key).copied()
     }
 
-    /// Adds sampled levels.
+    /// Looks up all `keys` grouped by shard so each shard mutex is locked at most once.
+    fn get_all(&self, keys: &[i64], out: &mut [Option<i32>]) -> bool {
+        let mut counts = [0_u8; Self::SHARDS];
+        if keys.len() <= 255 {
+            let mut by_shard = [0_u8; 255];
+            let mut offsets = [0_usize; Self::SHARDS];
+            for (i, &key) in keys.iter().enumerate() {
+                let s = Self::shard_index(key);
+                by_shard[i] = s as u8;
+                counts[s] += 1;
+            }
+            let mut sum = 0_usize;
+            for s in 0..Self::SHARDS {
+                offsets[s] = sum;
+                sum += usize::from(counts[s]);
+            }
+            let mut order = [0_u8; 255];
+            let mut write = offsets;
+            for i in 0..keys.len() {
+                let s = usize::from(by_shard[i]);
+                order[write[s]] = i as u8;
+                write[s] += 1;
+            }
+            let mut any = false;
+            for s in 0..Self::SHARDS {
+                let start = offsets[s];
+                let end = start + usize::from(counts[s]);
+                if start == end {
+                    continue;
+                }
+                let Some(levels) = lock_briefly(&self.levels[s]) else {
+                    continue;
+                };
+                for &idx in &order[start..end] {
+                    let i = usize::from(idx);
+                    let hit = levels.get(&keys[i]).copied();
+                    any |= hit.is_some();
+                    out[i] = hit;
+                }
+            }
+            return any;
+        }
+        let mut any = false;
+        for (&key, slot) in keys.iter().zip(out.iter_mut()) {
+            let hit = self.get(key);
+            any |= hit.is_some();
+            *slot = hit;
+        }
+        any
+    }
+
+    /// Adds sampled levels, locking each shard mutex at most once per batch.
     fn insert_all(&self, entries: &[(i64, i32)]) {
+        if entries.is_empty() {
+            return;
+        }
+        if entries.len() <= 255 {
+            let mut counts = [0_u8; Self::SHARDS];
+            let mut by_shard = [0_u8; 255];
+            let mut offsets = [0_usize; Self::SHARDS];
+            for (i, &(key, _)) in entries.iter().enumerate() {
+                let s = Self::shard_index(key);
+                by_shard[i] = s as u8;
+                counts[s] += 1;
+            }
+            let mut sum = 0_usize;
+            for s in 0..Self::SHARDS {
+                offsets[s] = sum;
+                sum += usize::from(counts[s]);
+            }
+            let mut order = [0_u8; 255];
+            let mut write = offsets;
+            for i in 0..entries.len() {
+                let s = usize::from(by_shard[i]);
+                order[write[s]] = i as u8;
+                write[s] += 1;
+            }
+            for s in 0..Self::SHARDS {
+                let start = offsets[s];
+                let end = start + usize::from(counts[s]);
+                if start == end {
+                    continue;
+                }
+                let Some(mut levels) = lock_briefly(&self.levels[s]) else {
+                    continue;
+                };
+                if levels.len() + (end - start) > self.max_per_shard {
+                    levels.clear();
+                }
+                for &idx in &order[start..end] {
+                    let (key, level) = entries[usize::from(idx)];
+                    levels.insert(key, level);
+                }
+            }
+            return;
+        }
         for &(key, level) in entries {
             let shard = &self.levels[Self::shard_index(key)];
             let Some(mut levels) = lock_briefly(shard) else {
@@ -673,11 +767,7 @@ impl NoiseBasedAquifer {
         };
         let mut any_known = false;
         if let Some(shared) = &self.shared_levels {
-            for (&key, slot) in keys.iter().zip(known.iter_mut()) {
-                let hit = shared.get(key);
-                any_known |= hit.is_some();
-                *slot = hit;
-            }
+            any_known = shared.get_all(keys, known);
         }
         let mut max_y = i32::MIN;
         if any_known {

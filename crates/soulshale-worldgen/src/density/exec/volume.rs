@@ -75,33 +75,51 @@ impl Program {
                 self.volume_masked(ctx, shift_z, &mut shift_z_buffer, v, mask);
                 let noise = self.noise(noise);
                 let mut index = 0;
-                // Cache the previous exact (nx, ny, nz) sample in each column: 2D shifted noises
-                // (e.g. climate temperature/humidity/continents/erosion/weirdness with y_scale=0
-                // and Y-invariant shifts) repeat the exact same input across every Y row.
-                for z in 0..v.size_z {
-                    let base_z = f64::from(v.block_z(z)) * xz_scale;
-                    for x in 0..v.size_x {
-                        let base_x = f64::from(v.block_x(x)) * xz_scale;
-                        let mut last: Option<(u64, u64, u64, f32)> = None;
-                        for y in 0..v.size_y {
-                            if !needed(mask, index) {
-                                index += 1;
-                                continue;
-                            }
-                            let nx = base_x + f64::from(out[index]);
-                            let ny = f64::from(v.block_y(y)) * y_scale;
-                            let nz = base_z + f64::from(shift_z_buffer[index]);
-                            let (bx, by, bz) = (nx.to_bits(), ny.to_bits(), nz.to_bits());
-                            let val = match last {
-                                Some((lx, ly, lz, v)) if lx == bx && ly == by && lz == bz => v,
-                                _ => {
-                                    let v = noise.get(nx, ny, nz);
-                                    last = Some((bx, by, bz, v));
-                                    v
+                // Only deduplicate consecutive identical (nx, ny, nz) inputs on 2D shifted noises
+                // (`y_scale == 0.0`); 3D noises run the branch-free loop with zero overhead.
+                if y_scale == 0.0 {
+                    for z in 0..v.size_z {
+                        let base_z = f64::from(v.block_z(z)) * xz_scale;
+                        for x in 0..v.size_x {
+                            let base_x = f64::from(v.block_x(x)) * xz_scale;
+                            let mut last: Option<(u64, u64, f32)> = None;
+                            for _y in 0..v.size_y {
+                                if !needed(mask, index) {
+                                    index += 1;
+                                    continue;
                                 }
-                            };
-                            out[index] = val;
-                            index += 1;
+                                let nx = base_x + f64::from(out[index]);
+                                let nz = base_z + f64::from(shift_z_buffer[index]);
+                                let (bx, bz) = (nx.to_bits(), nz.to_bits());
+                                let val = match last {
+                                    Some((lx, lz, prev)) if lx == bx && lz == bz => prev,
+                                    _ => {
+                                        let sampled = noise.get(nx, 0.0, nz);
+                                        last = Some((bx, bz, sampled));
+                                        sampled
+                                    }
+                                };
+                                out[index] = val;
+                                index += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for z in 0..v.size_z {
+                        let base_z = f64::from(v.block_z(z)) * xz_scale;
+                        for x in 0..v.size_x {
+                            let base_x = f64::from(v.block_x(x)) * xz_scale;
+                            for y in 0..v.size_y {
+                                if !needed(mask, index) {
+                                    index += 1;
+                                    continue;
+                                }
+                                let nx = base_x + f64::from(out[index]);
+                                let ny = f64::from(v.block_y(y)) * y_scale;
+                                let nz = base_z + f64::from(shift_z_buffer[index]);
+                                out[index] = noise.get(nx, ny, nz);
+                                index += 1;
+                            }
                         }
                     }
                 }
@@ -122,31 +140,55 @@ impl Program {
                 self.volume_masked(ctx, shift_z, &mut shift_z_buffer, v, mask);
                 let noise = self.noise(noise);
                 let mut index = 0;
-                for z in 0..v.size_z {
-                    let base_z = f64::from(v.block_z(z)) * xz_scale;
-                    for x in 0..v.size_x {
-                        let base_x = f64::from(v.block_x(x)) * xz_scale;
-                        let mut last: Option<(u64, u64, u64, f32)> = None;
-                        for y in 0..v.size_y {
-                            if !needed(mask, index) {
-                                index += 1;
-                                continue;
-                            }
-                            let nx = base_x + f64::from(out[index]);
-                            let ny = f64::from(v.block_y(y)) * y_scale
-                                + f64::from(shift_y_buffer[index]);
-                            let nz = base_z + f64::from(shift_z_buffer[index]);
-                            let (bx, by, bz) = (nx.to_bits(), ny.to_bits(), nz.to_bits());
-                            let val = match last {
-                                Some((lx, ly, lz, v)) if lx == bx && ly == by && lz == bz => v,
-                                _ => {
-                                    let v = noise.get(nx, ny, nz);
-                                    last = Some((bx, by, bz, v));
-                                    v
+                if y_scale == 0.0 {
+                    for z in 0..v.size_z {
+                        let base_z = f64::from(v.block_z(z)) * xz_scale;
+                        for x in 0..v.size_x {
+                            let base_x = f64::from(v.block_x(x)) * xz_scale;
+                            let mut last: Option<(u64, u64, u64, f32)> = None;
+                            for _y in 0..v.size_y {
+                                if !needed(mask, index) {
+                                    index += 1;
+                                    continue;
                                 }
-                            };
-                            out[index] = val;
-                            index += 1;
+                                let nx = base_x + f64::from(out[index]);
+                                let ny = f64::from(shift_y_buffer[index]);
+                                let nz = base_z + f64::from(shift_z_buffer[index]);
+                                let (bx, by, bz) = (nx.to_bits(), ny.to_bits(), nz.to_bits());
+                                let val = match last {
+                                    Some((lx, ly, lz, prev))
+                                        if lx == bx && ly == by && lz == bz =>
+                                    {
+                                        prev
+                                    }
+                                    _ => {
+                                        let sampled = noise.get(nx, ny, nz);
+                                        last = Some((bx, by, bz, sampled));
+                                        sampled
+                                    }
+                                };
+                                out[index] = val;
+                                index += 1;
+                            }
+                        }
+                    }
+                } else {
+                    for z in 0..v.size_z {
+                        let base_z = f64::from(v.block_z(z)) * xz_scale;
+                        for x in 0..v.size_x {
+                            let base_x = f64::from(v.block_x(x)) * xz_scale;
+                            for y in 0..v.size_y {
+                                if !needed(mask, index) {
+                                    index += 1;
+                                    continue;
+                                }
+                                let nx = base_x + f64::from(out[index]);
+                                let ny = f64::from(v.block_y(y)) * y_scale
+                                    + f64::from(shift_y_buffer[index]);
+                                let nz = base_z + f64::from(shift_z_buffer[index]);
+                                out[index] = noise.get(nx, ny, nz);
+                                index += 1;
+                            }
                         }
                     }
                 }

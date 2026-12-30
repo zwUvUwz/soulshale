@@ -50,8 +50,8 @@ pub(super) struct MaterialRuleContext<'a> {
     pub(super) surface_gradient_z: i32,
     pub(super) surface_depth: i32,
     /// The surface noise of the 16 × 16 columns of the chunk at `surface_noise_at`
-    /// (index `x + z * 16`), sampled in one batch.
-    surface_noise: [f32; 256],
+    /// (index `x + z * 16`), sampled in one batch. Kept boxed to keep `MaterialRuleContext` small.
+    surface_noise: Box<[f32; 256]>,
     surface_noise_at: Option<(i32, i32)>,
     surface_secondary_update: u64,
     surface_secondary: f64,
@@ -248,7 +248,7 @@ impl<'a> MaterialRuleContext<'a> {
             surface_gradient_x: 0,
             surface_gradient_z: 0,
             surface_depth: 0,
-            surface_noise: [0.0; 256],
+            surface_noise: Box::new([0.0; 256]),
             surface_noise_at: None,
             surface_secondary_update: 0,
             surface_secondary: 0.0,

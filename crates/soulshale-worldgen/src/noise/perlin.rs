@@ -7,6 +7,8 @@ use soulshale_base::jcast;
 use soulshale_base::math::floor;
 use soulshale_base::random::RandomSource;
 
+#[cfg(target_arch = "x86_64")]
+use super::gradient::GRADIENT;
 use super::gradient::{GradientNoise, dot_xz, smoothstep, wrap};
 use super::lanes::F32x4;
 use super::stack::Octave;
@@ -406,59 +408,45 @@ fn add_columns_4<P: Points>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::{
-        __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_ps, _mm256_and_si256,
-        _mm256_andnot_ps, _mm256_blendv_ps, _mm256_castsi256_ps, _mm256_i32gather_epi32,
-        _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
-        _mm256_sllv_epi32, _mm256_srai_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_sub_ps,
-        _mm256_xor_ps,
+        __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256, _mm256_blendv_ps,
+        _mm256_castsi256_ps, _mm256_i32gather_epi32, _mm256_loadu_ps, _mm256_mul_ps,
+        _mm256_permutevar8x32_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_sub_ps,
     };
 
     use super::super::lanes::{Avx2, convert};
-    use super::{Column, DensityVolume, GradientNoise, Points, Rows, column_at};
+    use super::{Column, DensityVolume, GRADIENT, GradientNoise, Points, Rows, column_at};
     use soulshale_base::jcast;
 
     const LANES: usize = 8;
 
-    // Bit-reversed 16-bit masks shifted to bit 16..31 so `_mm256_sllv_epi32(mask, g)` places
-    // bit `g` of `GRADIENT[0..16]` directly at bit 31 (sign bit). Eliminates 6 YMM registers
-    // and double-`vpermps` table lookups per component while preserving exact IEEE-754 bits.
-    const GX_ZERO: i32 = 0x00F5_0000_u32.cast_signed(); // indices {8,9,10,11,13,15}
-    const GX_NEG: i32 = 0x5502_0000_u32.cast_signed(); // indices {1,3,5,7,14}
-    const GZ_ZERO: i32 = 0xF00A_0000_u32.cast_signed(); // indices {0,1,2,3,12,14}
-    const GZ_NEG: i32 = 0x0331_0000_u32.cast_signed(); // indices {6,7,10,11,15}
-    const GY_ZERO: i32 = 0x0F00_0000_u32.cast_signed(); // indices {4,5,6,7}
-    const GY_NEG: i32 = 0x3055_0000_u32.cast_signed(); // indices {2,3,9,11,13,15}
+    /// One component of the gradients of 16 indices, split in two halves of eight.
+    #[derive(Clone, Copy)]
+    struct Component(__m256, __m256);
 
-    /// Exact IEEE-754 `g * v` for `g in {-1.0, +0.0, +1.0}` without table lookups (including
-    /// signed zero when `g == 0.0`).
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn grad_mul(v: __m256, g: __m256i, zero_mask: i32, neg_mask: i32, sign_bit: __m256) -> __m256 {
-        let z = _mm256_castsi256_ps(_mm256_srai_epi32::<31>(_mm256_sllv_epi32(
-            _mm256_set1_epi32(zero_mask),
-            g,
-        )));
-        let n = _mm256_and_ps(
-            _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(neg_mask), g)),
-            sign_bit,
-        );
-        let signed_zero = _mm256_and_ps(v, sign_bit);
-        _mm256_blendv_ps(_mm256_xor_ps(v, n), signed_zero, z)
-    }
+    impl Component {
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn of(component: usize) -> Self {
+            let half = |from: usize| -> __m256 {
+                convert::m256(std::array::from_fn(|i| GRADIENT[from + i][component]))
+            };
+            Self(half(0), half(8))
+        }
 
-    /// Exact `GRADIENT[g][1]` in `{-1.0, +0.0, +1.0}` without table lookups.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn grad_y_val(g: __m256i, one: __m256, sign_bit: __m256) -> __m256 {
-        let z = _mm256_castsi256_ps(_mm256_srai_epi32::<31>(_mm256_sllv_epi32(
-            _mm256_set1_epi32(GY_ZERO),
-            g,
-        )));
-        let n = _mm256_and_ps(
-            _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(GY_NEG), g)),
-            sign_bit,
-        );
-        _mm256_xor_ps(_mm256_andnot_ps(z, one), n)
+        /// The component of the gradients at `index` (`0..16`) per lane.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn at(self, index: __m256i) -> __m256 {
+            let low = _mm256_permutevar8x32_ps(self.0, index);
+            let high = _mm256_permutevar8x32_ps(self.1, index);
+            // Bit 3 of the index, moved to the sign bit, picks the half.
+            _mm256_blendv_ps(
+                low,
+                high,
+                _mm256_castsi256_ps(_mm256_slli_epi32::<28>(index)),
+            )
+        }
     }
 
     #[inline]
@@ -497,12 +485,16 @@ mod avx2 {
         unsafe { kernel(noise, buffer, volume, xz_scale, amplitude, points, row_of) }
     }
 
-    /// Updates the eight corner dot-product bases (`xz`) and Y gradients (`gy`) for `floor_y`.
+    /// Updates the eight corner dot-product bases (`xz`) and Y gradients (`gy`) for `floor_y`
+    /// using hoisted `vpermps` gradient tables (3 uops/component vs 6+ uops for variable shifts).
     #[allow(clippy::too_many_arguments, reason = "AVX2 lane state registers")]
     #[inline]
     #[target_feature(enable = "avx2")]
     fn fill_cells(
         pairs: &[u32; 256],
+        grad_x: Component,
+        grad_y: Component,
+        grad_z: Component,
         x0: __m256i,
         x1: __m256i,
         floor_y: i32,
@@ -516,8 +508,6 @@ mod avx2 {
     ) {
         let low_byte = _mm256_set1_epi32(0xFF);
         let low_nibble = _mm256_set1_epi32(15);
-        let one = _mm256_set1_ps(1.0);
-        let sign_bit = _mm256_set1_ps(-0.0);
         let floor_y = _mm256_set1_epi32(floor_y);
         let xy0 = gather_pairs(pairs, _mm256_add_epi32(x0, floor_y));
         let xy1 = gather_pairs(pairs, _mm256_add_epi32(x1, floor_y));
@@ -534,15 +524,15 @@ mod avx2 {
             let g = _mm256_and_si256(_mm256_srli_epi32::<16>(xyz), low_nibble);
             let g1 = _mm256_and_si256(_mm256_srli_epi32::<24>(xyz), low_nibble);
             xz[i] = _mm256_add_ps(
-                grad_mul(cx, g, GX_ZERO, GX_NEG, sign_bit),
-                grad_mul(rz, g, GZ_ZERO, GZ_NEG, sign_bit),
+                _mm256_mul_ps(grad_x.at(g), cx),
+                _mm256_mul_ps(grad_z.at(g), rz),
             );
-            gy[i] = grad_y_val(g, one, sign_bit);
+            gy[i] = grad_y.at(g);
             xz[i + 4] = _mm256_add_ps(
-                grad_mul(cx, g1, GX_ZERO, GX_NEG, sign_bit),
-                grad_mul(rz1, g1, GZ_ZERO, GZ_NEG, sign_bit),
+                _mm256_mul_ps(grad_x.at(g1), cx),
+                _mm256_mul_ps(grad_z.at(g1), rz1),
             );
-            gy[i + 4] = grad_y_val(g1, one, sign_bit);
+            gy[i + 4] = grad_y.at(g1);
         }
     }
 
@@ -564,6 +554,7 @@ mod avx2 {
         }
         let mut rows = Rows::new(size_y);
         let amplitude = _mm256_set1_ps(amplitude);
+        let (grad_x, grad_y, grad_z) = (Component::of(0), Component::of(1), Component::of(2));
         for (group_index, group) in buffer[..columns * size_y]
             .chunks_mut(LANES * size_y)
             .enumerate()
@@ -639,6 +630,9 @@ mod avx2 {
                     if last_floor_y != row.floor {
                         fill_cells(
                             &noise.pairs,
+                            grad_x,
+                            grad_y,
+                            grad_z,
                             x0,
                             x1,
                             row.floor,
@@ -681,6 +675,9 @@ mod avx2 {
                 if last_floor_y != row.floor {
                     fill_cells(
                         &noise.pairs,
+                        grad_x,
+                        grad_y,
+                        grad_z,
                         x0,
                         x1,
                         row.floor,
