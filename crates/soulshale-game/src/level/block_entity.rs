@@ -888,23 +888,28 @@ impl Level {
     /// in the list (its slot is live).
     #[inline]
     fn tick_ticker<T: Timer>(&mut self, timer: &mut T, pos: BlockPos, id: u32) -> bool {
-        let ticker = match self.block_entities.entry(pos) {
-            Some(entry) if entry.ticker == Some(id) => ticker_of(&entry.entity),
-            _ => return false,
+        // `LevelChunk.isTicking`: inside the world border (the chunk ticks).
+        if !self.border.is_block_within_bounds(pos) {
+            return self
+                .block_entities
+                .entry(pos)
+                .is_some_and(|entry| entry.ticker == Some(id));
+        }
+        let state = self.block(pos);
+        let Some((ticker, valid)) = self.block_entities.entry(pos).and_then(|entry| {
+            (entry.ticker == Some(id)).then(|| {
+                (
+                    ticker_of(&entry.entity),
+                    is_valid(&entry.entity, state),
+                )
+            })
+        }) else {
+            return false;
         };
         let Some(ticker) = ticker else {
             return true;
         };
-        // `LevelChunk.isTicking`: inside the world border (the chunk ticks).
-        if !self.border.is_block_within_bounds(pos) {
-            return true;
-        }
-        let state = self.block(pos);
-        if self
-            .block_entities
-            .get(pos)
-            .is_some_and(|entity| is_valid(entity, state))
-        {
+        if valid {
             let mark = timer.start();
             ticker(self, pos, state);
             timer.record(pos, mark, || {

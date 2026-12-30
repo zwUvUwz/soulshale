@@ -564,22 +564,30 @@ impl Level {
             }
             out
         });
-        let picks: Vec<Pick> = replies
-            .into_iter()
-            .flat_map(|reply| reply.changes)
-            .collect();
-        for (i, &pick) in picks.iter().enumerate() {
-            // The picks ahead start loading into the cache while this one ticks.
-            for (ahead, stage) in [(8, 0), (5, 1), (3, 2)] {
-                if let Some(&next) = picks.get(i + ahead) {
-                    self.prefetch_pick(next, stage);
+        for reply in &replies {
+            let picks = &reply.changes;
+            let mut last_prefetched_chunk: Option<ChunkPos> = None;
+            for (i, &pick) in picks.iter().enumerate() {
+                // The picks ahead start loading into the cache while this one ticks.
+                for (ahead, stage) in [(8, 0), (5, 1), (3, 2)] {
+                    if let Some(&next) = picks.get(i + ahead) {
+                        if stage == 0 {
+                            let (Pick::Precipitation(p) | Pick::Block(p)) = next;
+                            let cp = p.chunk();
+                            if last_prefetched_chunk == Some(cp) {
+                                continue;
+                            }
+                            last_prefetched_chunk = Some(cp);
+                        }
+                        self.prefetch_pick(next, stage);
+                    }
                 }
+                match pick {
+                    Pick::Precipitation(pos) => self.tick_precipitation_at(pos),
+                    Pick::Block(pos) => self.random_tick_at(pos),
+                }
+                self.plugin_safe_point();
             }
-            match pick {
-                Pick::Precipitation(pos) => self.tick_precipitation_at(pos),
-                Pick::Block(pos) => self.random_tick_at(pos),
-            }
-            self.plugin_safe_point();
         }
     }
 

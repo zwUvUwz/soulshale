@@ -984,31 +984,39 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> Tri
 
 /// `TrialSpawnerBlock`'s server ticker (`TrialSpawner.tickServer`).
 pub fn tick(level: &mut Level, pos: BlockPos, block: BlockState) {
-    let level_data = level.game_data_arc().cloned();
     let ominous = block.get(OMINOUS) == Some(true);
     let game_time = level.game_time();
-    let Some(s) = spawner_mut(level, pos) else {
-        return;
+    let has_mobs = {
+        let Some(s) = spawner_mut(level, pos) else {
+            return;
+        };
+        s.ominous = ominous;
+        !s.current_mobs.is_empty()
     };
-    s.ominous = ominous;
-    let ticks_between = i64::from(s.active_config(level_data.as_deref()).ticks_between_spawn);
-    let mobs = std::mem::take(&mut s.current_mobs);
-    let mut kept = Vec::with_capacity(mobs.len());
-    let mut removed = false;
-    for (uuid, id) in mobs {
-        let id = id.or_else(|| find_mob(level, pos, uuid));
-        if mob_untracked(level, pos, uuid, id) {
-            removed = true;
-        } else {
-            kept.push((uuid, id));
+    if has_mobs {
+        let level_data = level.game_data_arc().cloned();
+        let Some(s) = spawner_mut(level, pos) else {
+            return;
+        };
+        let ticks_between = i64::from(s.active_config(level_data.as_deref()).ticks_between_spawn);
+        let mobs = std::mem::take(&mut s.current_mobs);
+        let mut kept = Vec::with_capacity(mobs.len());
+        let mut removed = false;
+        for (uuid, id) in mobs {
+            let id = id.or_else(|| find_mob(level, pos, uuid));
+            if mob_untracked(level, pos, uuid, id) {
+                removed = true;
+            } else {
+                kept.push((uuid, id));
+            }
         }
-    }
-    let Some(s) = spawner_mut(level, pos) else {
-        return;
-    };
-    s.current_mobs = kept;
-    if removed {
-        s.next_mob_spawns_at = game_time + ticks_between;
+        let Some(s) = spawner_mut(level, pos) else {
+            return;
+        };
+        s.current_mobs = kept;
+        if removed {
+            s.next_mob_spawns_at = game_time + ticks_between;
+        }
     }
     let state = TrialState::of(block);
     let next = tick_and_get_next(level, pos, state);

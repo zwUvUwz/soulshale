@@ -435,11 +435,6 @@ impl MobSpawner {
             out.insert("SpawnPotentials", self.spawn_potentials.to_nbt());
         }
     }
-
-    /// `isNearPlayer`.
-    fn is_near_player(&self, level: &Level, pos: BlockPos) -> bool {
-        has_nearby_alive_player(level, center(pos), f64::from(self.required_player_range))
-    }
 }
 
 /// Where a `BaseSpawner` lives: in a spawner block or in a spawner minecart.
@@ -447,6 +442,16 @@ impl MobSpawner {
 enum Holder {
     Block(BlockPos),
     Minecart(EntityId),
+}
+
+fn spawner_ref(level: &Level, holder: Holder) -> Option<&MobSpawner> {
+    match holder {
+        Holder::Block(pos) => match level.block_entity(pos) {
+            Some(BlockEntity::Spawner(s)) => Some(s),
+            _ => None,
+        },
+        Holder::Minecart(id) => level.entities.minecart(id)?.spawner.as_deref(),
+    }
 }
 
 fn spawner_mut(level: &mut Level, holder: Holder) -> Option<&mut MobSpawner> {
@@ -540,25 +545,47 @@ pub fn tick_minecart(level: &mut Level, id: EntityId) {
 
 /// `BaseSpawner.serverTick(level, pos)`.
 fn server_tick(level: &mut Level, holder: Holder, pos: BlockPos) {
-    let Some(s) = spawner_mut(level, holder) else {
-        return;
-    };
-    let s = s.clone();
-    if !s.is_near_player(level, pos) || !level.spawner_env.spawner_blocks_work {
+    // Fast path: check `spawner_blocks_work` & player proximity via immutable borrow
+    // before cloning `MobSpawner` (avoids cloning NBT compounds on 99% of idle spawners).
+    if !level.spawner_env.spawner_blocks_work {
         return;
     }
-    if s.spawn_delay == -1 {
+    let Some(req_range) = spawner_ref(level, holder).map(|s| s.required_player_range) else {
+        return;
+    };
+    if !has_nearby_alive_player(level, center(pos), f64::from(req_range)) {
+        return;
+    }
+    let spawn_delay = match spawner_mut(level, holder) {
+        Some(spawner) => {
+            if spawner.spawn_delay > 0 {
+                spawner.spawn_delay -= 1;
+                return;
+            }
+            spawner.spawn_delay
+        }
+        None => return,
+    };
+    if spawn_delay == -1 {
         delay(level, holder);
+        // Preserve exact Vanilla order: after `delay()` resets `spawn_delay`, re-check `> 0`
+        // and decrement once before deciding whether to spawn on this tick.
+        let Some(spawner) = spawner_mut(level, holder) else {
+            return;
+        };
+        if spawner.spawn_delay > 0 {
+            spawner.spawn_delay -= 1;
+            return;
+        }
     }
-    let Some(spawner) = spawner_mut(level, holder) else {
-        return;
+    let (spawn_count, spawn_range, max_nearby) = match spawner_ref(level, holder) {
+        Some(spawner) => (
+            spawner.spawn_count,
+            spawner.spawn_range,
+            spawner.max_nearby_entities,
+        ),
+        None => return,
     };
-    if spawner.spawn_delay > 0 {
-        spawner.spawn_delay -= 1;
-        return;
-    }
-    let (spawn_count, spawn_range, max_nearby) =
-        (s.spawn_count, s.spawn_range, s.max_nearby_entities);
     let mut delayed = false;
     let Some(data) = next_spawn_data(level, holder) else {
         return;
