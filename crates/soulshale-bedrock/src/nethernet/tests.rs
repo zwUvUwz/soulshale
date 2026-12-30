@@ -454,3 +454,94 @@ fn trusted_proxies_are_exempt_from_the_signaling_limits() {
     assert!(answered("127.0.0.0/8"));
     assert!(!answered("10.0.0.0/8"));
 }
+
+/// All 128 KiB chunks of a multi-megabyte `.mcpack` cross real WebRTC (ICE/DTLS/SCTP)
+/// without stalling `NetConn`, dropping segments, or exceeding `max_send_queue`.
+#[test]
+fn nethernet_streams_multi_megabyte_mcpack_chunks() {
+    use sha2::{Digest, Sha256};
+
+    let mut blob = vec![0u8; 8 * 1024 * 1024];
+    for (i, b) in blob.iter_mut().enumerate() {
+        *b = u8::try_from(i.checked_rem(251).unwrap_or(0)).unwrap_or(0);
+    }
+    let manifest = br#"{"format_version":2,"header":{"name":"NN Pack","uuid":"e6f7d9a9-d687-4eed-bee6-af8c64cfbd00","version":[1,0,1]}}"#;
+    let mcpack = crate::packs::tests::build_test_zip(&[
+        ("manifest.json", manifest, true),
+        ("blob.bin", &blob, false),
+    ]);
+    let pack = crate::packs::ResourcePack::from_bytes(mcpack.clone()).expect("pack parses");
+
+    let mut pair = Pair::new(1);
+    let client_chan = loop {
+        pair.step();
+        assert_eq!(pair.ended, None);
+        if pair.conn.reliable.is_some()
+            && let Some(id) = pair.client.direct_api().channel_id_by_sctp_stream_id(0)
+        {
+            break id;
+        }
+    };
+    let _ = client_chan;
+    pair.conn.logged_in();
+
+    // Send sequentially one chunk at a time, matching real Bedrock PE client pacing.
+    let mut reassembled = Vec::with_capacity(mcpack.len());
+    let mut to_server = Vec::new();
+    let mut got = Vec::new();
+    for idx in 0..pack.chunk_count() {
+        let (off, slice) = pack.chunk(idx).expect("chunk exists");
+        let body = crate::packets::resource_pack_chunk_data(pack.key(), idx, off, slice);
+        let mut batch = Vec::new();
+        crate::batch::push_packet(&mut batch, crate::packets::id::RESOURCE_PACK_CHUNK_DATA, &body);
+        pair.conn.send_game(&batch);
+        assert!(!pair.conn.overloaded(32 << 20), "queue overloaded at chunk {idx}");
+
+        let mut chunk_buf = Vec::new();
+        let mut done_chunk = false;
+        for _ in 0..2000 {
+            pair.wake = drain_client(&mut pair.client, &mut to_server, &mut got);
+            for d in to_server.drain(..) {
+                pair.conn.receive(pair.client_addr, &d, pair.now).expect("srv recv");
+            }
+            let mut to_client = Vec::new();
+            pair.conn.flush(pair.now, |_, d| to_client.push(d.to_vec()));
+            assert_eq!(pair.conn.closed(), None, "closed at chunk {idx}");
+            for d in to_client {
+                let contents = d.as_slice().try_into().expect("datagram");
+                pair.client
+                    .handle_input(Input::Receive(
+                        pair.now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source: pair.server_addr,
+                            destination: pair.client_addr,
+                            contents,
+                        },
+                    ))
+                    .expect("cli recv");
+                pair.wake = drain_client(&mut pair.client, &mut to_server, &mut got);
+            }
+            for seg in got.drain(..) {
+                let rem = *seg.first().expect("segment header");
+                chunk_buf.extend_from_slice(seg.get(1..).unwrap_or_default());
+                if rem == 0 {
+                    done_chunk = true;
+                }
+            }
+            if done_chunk {
+                break;
+            }
+            pair.now += Duration::from_millis(2);
+            if pair.now >= pair.wake {
+                pair.client.handle_input(Input::Timeout(pair.now)).expect("timeout");
+            }
+        }
+        assert!(done_chunk, "chunk {idx} did not complete over NetherNet SCTP");
+        assert_eq!(chunk_buf, batch, "chunk {idx} batch bytes corrupted over SCTP");
+        reassembled.extend_from_slice(slice);
+    }
+    let got_sha: [u8; 32] = Sha256::digest(&reassembled).into();
+    assert_eq!(got_sha, pack.sha256);
+    assert_eq!(reassembled, mcpack);
+}

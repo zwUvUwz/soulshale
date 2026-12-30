@@ -431,7 +431,7 @@ fn read_local_payload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::DeflateEncoder;
