@@ -138,36 +138,3 @@ fn a_vehicle_turns_only_to_real_angles() {
     }
 }
 
-#[test]
-fn pack_response_reads_bedrock_1_26_enum_string_and_requested_keys() {
-    let mut body = Vec::new();
-    io::write_varu32(&mut body, 1);
-    io::write_str(&mut body, "downloading");
-    io::write_varu32(&mut body, 1);
-    io::write_str(&mut body, "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.0.7");
-    let detail = read_pack_response_detail(&body).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(detail.code, 1);
-    assert_eq!(
-        detail.packs,
-        vec!["e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.0.7".to_owned()]
-    );
-
-    let mut legacy = Vec::new();
-    io::write_varu32(&mut legacy, 2);
-    let legacy_detail = read_pack_response_detail(&legacy).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(legacy_detail.code, 2);
-    assert_eq!(legacy_detail.packs, Vec::<String>::new());
-
-    let mut req = Vec::new();
-    io::write_str(&mut req, "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.0.7");
-    req.extend_from_slice(&3i32.to_le_bytes());
-    assert_eq!(
-        read_pack_chunk_request(&req),
-        Ok(("e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.0.7".to_owned(), 3))
-    );
-
-    let mut neg = Vec::new();
-    io::write_str(&mut neg, "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.0.7");
-    neg.extend_from_slice(&(-1i32).to_le_bytes());
-    assert!(read_pack_chunk_request(&neg).is_err());
-}

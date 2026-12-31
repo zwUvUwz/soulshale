@@ -2,6 +2,7 @@
 //! resource pack handshake, then raw packets. It speaks only what the frontend needs.
 
 use p384::elliptic_curve::Generate;
+use sha2::Digest;
 use soulshale_platform::time::Duration;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -28,6 +29,8 @@ pub struct Client {
     codec: Codec,
     version: &'static Version,
     inbox: VecDeque<(u32, Vec<u8>)>,
+    /// The resource packs of the server, downloaded during the login.
+    pub packs: Vec<Vec<u8>>,
 }
 
 fn err<T>(e: impl std::fmt::Display) -> Result<T, String> {
@@ -40,87 +43,14 @@ impl Client {
         Self::connect_as(server, xuid, gamertag, Version::latest()).await
     }
 
-    /// Connects as a client of `version`, downloads every advertised resource pack chunk-by-chunk
-    /// while verifying SHA-256 and offsets, and finishes the resource pack stack handshake.
-    pub async fn connect_and_download_packs(
+    /// Connects as a client of `version` and logs in offline as `gamertag` with `xuid`; returns
+    /// after the resource pack handshake, before `start_game`.
+    pub async fn connect_as(
         server: SocketAddr,
         xuid: &str,
         gamertag: &str,
         version: &'static Version,
-    ) -> Result<(Self, Vec<DownloadedPack>), String> {
-        let (mut client, info_body) = Self::connect_to_packs(server, xuid, gamertag, version).await?;
-        let advertised = read_packs_info(&info_body)?;
-        let mut downloaded = Vec::with_capacity(advertised.len());
-        if !advertised.is_empty() {
-            let keys: Vec<String> = advertised.iter().map(|(u, v)| format!("{u}_{v}")).collect();
-            client
-                .send(
-                    id::RESOURCE_PACK_CLIENT_RESPONSE,
-                    &pack_response_with_packs(1, &keys),
-                )
-                .await?;
-            for _ in 0..keys.len() {
-                let data_info = client.recv(id::RESOURCE_PACK_DATA_INFO).await?;
-                let info = read_pack_data_info(&data_info)?;
-                let mut bytes = Vec::with_capacity(usize::try_from(info.size).unwrap_or(0));
-                for idx in 0..info.chunk_count {
-                    let mut req = Vec::with_capacity(info.key.len().saturating_add(8));
-                    io::write_str(&mut req, &info.key);
-                    req.extend_from_slice(&i32::try_from(idx).map_err(|_| "chunk idx overflow")?.to_le_bytes());
-                    client.send(id::RESOURCE_PACK_CHUNK_REQUEST, &req).await?;
-                    let chunk_body = client.recv(id::RESOURCE_PACK_CHUNK_DATA).await?;
-                    let (cid, cidx, offset, payload) = read_pack_chunk_data(&chunk_body)?;
-                    if cid != info.key || cidx != idx {
-                        return err(format!(
-                            "chunk mismatch: expected {} #{idx}, got {cid} #{cidx}",
-                            info.key
-                        ));
-                    }
-                    let expected_off = u64::try_from(bytes.len()).map_err(|_| "offset overflow")?;
-                    if offset != expected_off {
-                        return err(format!(
-                            "chunk offset mismatch for {} #{idx}: expected {expected_off}, got {offset}",
-                            info.key
-                        ));
-                    }
-                    bytes.extend_from_slice(&payload);
-                }
-                let actual_size = u64::try_from(bytes.len()).map_err(|_| "size overflow")?;
-                if actual_size != info.size {
-                    return err(format!(
-                        "size mismatch for {}: expected {}, got {actual_size}",
-                        info.key, info.size
-                    ));
-                }
-                let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
-                let mut actual_sha256 = [0u8; 32];
-                actual_sha256.copy_from_slice(&digest);
-                if actual_sha256 != info.sha256 {
-                    return err(format!("SHA-256 mismatch for {}", info.key));
-                }
-                downloaded.push(DownloadedPack {
-                    key: info.key,
-                    sha256: actual_sha256,
-                    data: bytes,
-                });
-            }
-        }
-        client
-            .send(id::RESOURCE_PACK_CLIENT_RESPONSE, &pack_response(2))
-            .await?;
-        client.recv(id::RESOURCE_PACK_STACK).await?;
-        client
-            .send(id::RESOURCE_PACK_CLIENT_RESPONSE, &pack_response(3))
-            .await?;
-        Ok((client, downloaded))
-    }
-
-    async fn connect_to_packs(
-        server: SocketAddr,
-        xuid: &str,
-        gamertag: &str,
-        version: &'static Version,
-    ) -> Result<(Self, Vec<u8>), String> {
+    ) -> Result<Self, String> {
         let socket = soulshale_platform::net::bind_udp(SocketAddr::from(([0, 0, 0, 0], 0)))
             .await
             .map_err(|e| e.to_string())?;
@@ -181,6 +111,7 @@ impl Client {
             codec: Codec::new(0, 6, 8 << 20, 4096),
             version,
             inbox: VecDeque::new(),
+            packs: Vec::new(),
         };
         client
             .send(
@@ -209,18 +140,10 @@ impl Client {
         }
         client.rak.logged_in();
         let info = client.recv(id::RESOURCE_PACKS_INFO).await?;
-        Ok((client, info))
-    }
-
-    /// Connects as a client of `version` and logs in offline as `gamertag` with `xuid`; returns
-    /// after the resource pack handshake, before `start_game`.
-    pub async fn connect_as(
-        server: SocketAddr,
-        xuid: &str,
-        gamertag: &str,
-        version: &'static Version,
-    ) -> Result<Self, String> {
-        let (mut client, _) = Self::connect_to_packs(server, xuid, gamertag, version).await?;
+        let offered = read_offered_packs(&info).map_err(|e| e.to_string())?;
+        if !offered.is_empty() {
+            client.download_packs(&offered).await?;
+        }
         client
             .send(id::RESOURCE_PACK_CLIENT_RESPONSE, &pack_response(2))
             .await?;
@@ -229,6 +152,45 @@ impl Client {
             .send(id::RESOURCE_PACK_CLIENT_RESPONSE, &pack_response(3))
             .await?;
         Ok(client)
+    }
+
+    /// Downloads the packs `names`, asking for all chunks of a pack at once.
+    async fn download_packs(&mut self, names: &[String]) -> Result<(), String> {
+        let mut response = pack_response(1);
+        io::write_len(&mut response, names.len());
+        for name in names {
+            io::write_str(&mut response, name);
+        }
+        self.send(id::RESOURCE_PACK_CLIENT_RESPONSE, &response)
+            .await?;
+        for _ in names {
+            let info = self.recv(id::RESOURCE_PACK_DATA_INFO).await?;
+            let (name, chunks, hash) = read_pack_data_info(&info).map_err(|e| e.to_string())?;
+            for index in 0..chunks {
+                let mut request = Vec::new();
+                io::write_str(&mut request, &name);
+                request.extend_from_slice(&index.to_le_bytes());
+                self.send(id::RESOURCE_PACK_CHUNK_REQUEST, &request).await?;
+            }
+            let mut pack = Vec::new();
+            for index in 0..chunks {
+                let chunk = self.recv(id::RESOURCE_PACK_CHUNK_DATA).await?;
+                let mut r = Reader::new(&chunk);
+                let of = r.string("name", 256).map_err(|e| e.to_string())?;
+                let at = r.u32().map_err(|e| e.to_string())?;
+                let offset = r.array().map(u64::from_le_bytes);
+                let offset = offset.map_err(|e| e.to_string())?;
+                if of != name || at != index || usize::try_from(offset) != Ok(pack.len()) {
+                    return err(format!("chunk {at} of {of} instead of {index} of {name}"));
+                }
+                pack.extend_from_slice(r.bytes("chunk", 8 << 20).map_err(|e| e.to_string())?);
+            }
+            if sha2::Sha256::digest(&pack)[..] != hash {
+                return err(format!("{name} does not have the announced hash"));
+            }
+            self.packs.push(pack);
+        }
+        Ok(())
     }
 
     /// The version the client speaks.
@@ -321,113 +283,46 @@ impl Client {
     }
 }
 
+/// The names (`<uuid>_<version>`) of the packs in `resource_packs_info`.
+fn read_offered_packs(info: &[u8]) -> io::Result<Vec<String>> {
+    let uuid = |r: &mut Reader<'_>| -> io::Result<u128> {
+        let [hi, lo] = [r.array()?, r.array()?].map(u64::from_le_bytes);
+        Ok(u128::from(hi).wrapping_shl(64) | u128::from(lo))
+    };
+    let mut r = Reader::new(info);
+    r.take(4)?;
+    uuid(&mut r)?;
+    r.string("world template", 256)?;
+    (0..r.len("packs", 1024)?)
+        .map(|_| {
+            let id = soulshale_protocol::types::Uuid(uuid(&mut r)?);
+            let name = format!("{id}_{}", r.string("version", 256)?);
+            r.take(8)?;
+            for _ in 0..3 {
+                r.string("key, subpack, identity", 256)?;
+            }
+            r.take(3)?;
+            r.string("download address", 1024)?;
+            Ok(name)
+        })
+        .collect()
+}
+
+/// Name, number of chunks and SHA-256 of a `resource_pack_data_info`.
+fn read_pack_data_info(info: &[u8]) -> io::Result<(String, u32, Vec<u8>)> {
+    let mut r = Reader::new(info);
+    let name = r.string("name", 256)?.to_owned();
+    r.u32()?;
+    let chunks = r.u32()?;
+    r.take(8)?;
+    Ok((name, chunks, r.bytes("hash", 64)?.to_vec()))
+}
+
 fn pack_response(code: u32) -> Vec<u8> {
     let mut out = Vec::new();
     io::write_varu32(&mut out, code);
-    let label = match code {
-        0 => "cancel",
-        1 => "downloading",
-        2 => "downloadingfinished",
-        3 => "resourcepackstackfinished",
-        _ => "",
-    };
-    io::write_str(&mut out, label);
+    io::write_str(&mut out, "");
     out
-}
-
-fn pack_response_with_packs(code: u32, packs: &[String]) -> Vec<u8> {
-    let mut out = pack_response(code);
-    io::write_len(&mut out, packs.len());
-    for p in packs {
-        io::write_str(&mut out, p);
-    }
-    out
-}
-
-/// Resource pack downloaded and verified by [`Client::connect_and_download_packs`].
-#[derive(Debug, Clone)]
-pub struct DownloadedPack {
-    /// Pack key `"<uuid>_<version>"`.
-    pub key: String,
-    /// Verified SHA-256 digest of `data`.
-    pub sha256: [u8; 32],
-    /// Reassembled `.mcpack` bytes.
-    pub data: Vec<u8>,
-}
-
-struct PackDataInfo {
-    key: String,
-    chunk_count: u32,
-    size: u64,
-    sha256: [u8; 32],
-}
-
-fn read_packs_info(body: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let mut r = Reader::new(body);
-    let _required = r.bool().map_err(|e| e.to_string())?;
-    let _addons = r.bool().map_err(|e| e.to_string())?;
-    let _scripts = r.bool().map_err(|e| e.to_string())?;
-    let _vibrant = r.bool().map_err(|e| e.to_string())?;
-    r.take(16).map_err(|e| e.to_string())?; // template uuid
-    r.string("template version", 64).map_err(|e| e.to_string())?;
-    let count = r.len("packs", 64).map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let hi = r.u64().map_err(|e| e.to_string())?;
-        let lo = r.u64().map_err(|e| e.to_string())?;
-        let uuid_hex = format!("{hi:016x}{lo:016x}");
-        let g1 = uuid_hex.get(0..8).unwrap_or_default();
-        let g2 = uuid_hex.get(8..12).unwrap_or_default();
-        let g3 = uuid_hex.get(12..16).unwrap_or_default();
-        let g4 = uuid_hex.get(16..20).unwrap_or_default();
-        let g5 = uuid_hex.get(20..32).unwrap_or_default();
-        let uuid_str = format!("{g1}-{g2}-{g3}-{g4}-{g5}");
-        let version = r.string("pack version", 64).map_err(|e| e.to_string())?.to_owned();
-        let _size = r.u64().map_err(|e| e.to_string())?;
-        r.string("content key", 128).map_err(|e| e.to_string())?;
-        r.string("sub pack", 128).map_err(|e| e.to_string())?;
-        r.string("content id", 128).map_err(|e| e.to_string())?;
-        let _scripts = r.bool().map_err(|e| e.to_string())?;
-        let _addon = r.bool().map_err(|e| e.to_string())?;
-        let _rtx = r.bool().map_err(|e| e.to_string())?;
-        r.string("download url", 256).map_err(|e| e.to_string())?;
-        out.push((uuid_str, version));
-    }
-    Ok(out)
-}
-
-fn read_pack_data_info(body: &[u8]) -> Result<PackDataInfo, String> {
-    let mut r = Reader::new(body);
-    let key = r.string("pack id", 128).map_err(|e| e.to_string())?.to_owned();
-    let _chunk_size = r.u32().map_err(|e| e.to_string())?;
-    let chunk_count = r.u32().map_err(|e| e.to_string())?;
-    let size = r.u64().map_err(|e| e.to_string())?;
-    let hash_bytes = r.bytes("sha256", 64).map_err(|e| e.to_string())?;
-    if hash_bytes.len() != 32 {
-        return err(format!("expected 32-byte sha256, got {}", hash_bytes.len()));
-    }
-    let mut sha256 = [0u8; 32];
-    sha256.copy_from_slice(hash_bytes);
-    let _premium = r.bool().map_err(|e| e.to_string())?;
-    let _pack_type = r.u8().map_err(|e| e.to_string())?;
-    Ok(PackDataInfo {
-        key,
-        chunk_count,
-        size,
-        sha256,
-    })
-}
-
-fn read_pack_chunk_data(body: &[u8]) -> Result<(String, u32, u64, Vec<u8>), String> {
-    let mut r = Reader::new(body);
-    let key = r.string("pack id", 128).map_err(|e| e.to_string())?.to_owned();
-    let idx = r.u32().map_err(|e| e.to_string())?;
-    let offset = r.u64().map_err(|e| e.to_string())?;
-    let data = r
-        .bytes("chunk data", 1 << 20)
-        .map_err(|e| e.to_string())?
-        .to_vec();
-    Ok((key, idx, offset, data))
 }
 
 async fn recv_raw(socket: &UdpSocket, kind: u8) -> Result<Vec<u8>, String> {

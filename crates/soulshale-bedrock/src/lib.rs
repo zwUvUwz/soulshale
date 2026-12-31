@@ -54,8 +54,8 @@ mod names;
 mod nbt;
 mod nethernet;
 mod num;
-mod packs;
 mod packets;
+mod packs;
 mod png;
 mod properties;
 mod raknet;
@@ -80,7 +80,6 @@ use tokio::sync::mpsc;
 pub use custom_entities::{CustomEntities, CustomEntityDef};
 pub use custom_items::{CustomItemDef, CustomItems};
 pub use forms::{BedrockPlayer, FormHandler, Forms, SendError};
-pub use packs::{ResourcePack, load_packs_from_dir};
 pub use raknet::Limits as RakNetLimits;
 pub use version::Version;
 
@@ -147,10 +146,10 @@ pub struct BedrockConfig {
     pub lan_discovery: Option<SocketAddr>,
     /// Where the attack cooldown shows (`bedrock.attack-indicator`).
     pub attack_indicator: AttackIndicator,
-    /// Bedrock resource packs (`.mcpack` / `.zip`) served to connecting PE clients.
-    pub resource_packs: Arc<Vec<packs::ResourcePack>>,
-    /// Whether connecting Bedrock clients must accept the advertised resource packs.
-    pub resource_packs_required: bool,
+    /// Folder with the resource packs for the players (empty: none).
+    pub resource_packs: String,
+    /// Only players who take the resource packs may join.
+    pub require_resource_packs: bool,
     /// Custom Bedrock item definitions loaded from Geyser v2 `custom_mappings/*.json`.
     pub custom_items: Arc<custom_items::CustomItems>,
     /// Custom `ModelEngine` entity definitions loaded from `custom_mappings/modelengine_models.json`.
@@ -197,8 +196,8 @@ impl Default for BedrockConfig {
             log_ips: true,
             lan_discovery: None,
             attack_indicator: AttackIndicator::default(),
-            resource_packs: Arc::default(),
-            resource_packs_required: false,
+            resource_packs: String::new(),
+            require_resource_packs: false,
             custom_items: Arc::default(),
             custom_entities: Arc::default(),
         }
@@ -376,6 +375,7 @@ impl Frontend {
     ) -> std::io::Result<Self> {
         login::check_name_prefix(&config.name_prefix)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let packs = packs::Packs::load(&config.resource_packs, login_places(&config));
         #[expect(
             clippy::disallowed_methods,
             reason = "its threads get the server's stack below"
@@ -458,11 +458,7 @@ impl Frontend {
         let custom_palettes = build_custom_palettes(&config.custom_items);
         let shared = Arc::new(session::Shared {
             cache: chunk::ChunkCache::new(config.chunk_cache_sections),
-            pending: {
-                let pending = places(config.max_pending_logins, config.max_connections_per_ip);
-                pending.set_trusted_networks(config.trusted_proxies.clone());
-                pending
-            },
+            pending: login_places(&config),
             offered: places(
                 MAX_OFFERED,
                 MAX_OFFERED_PER_IP.min(config.max_connections_per_ip),
@@ -485,6 +481,7 @@ impl Frontend {
             joins: Mutex::default(),
             skin_bytes: Mutex::new(session::skin_budget()),
             restarting: std::sync::atomic::AtomicBool::new(false),
+            packs,
         });
         let socket = Arc::new(socket);
         let signaling = signaling.map(|incoming| {
@@ -665,6 +662,13 @@ const MAX_OFFERED_PER_IP: u32 = 4;
 /// group, fewer when most are taken.
 pub(crate) fn places(max: u32, per_ip: u32) -> Arc<ConnectionLimiter> {
     ConnectionLimiter::new(usize::try_from(max).unwrap_or(usize::MAX), per_ip)
+}
+
+/// Places of players who are logging in.
+fn login_places(config: &BedrockConfig) -> Arc<ConnectionLimiter> {
+    let places = places(config.max_pending_logins, config.max_connections_per_ip);
+    places.set_trusted_networks(config.trusted_proxies.clone());
+    places
 }
 
 /// Runs its closure when dropped, also when the task that holds it panics.

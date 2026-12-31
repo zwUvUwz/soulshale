@@ -258,6 +258,7 @@ pub(crate) mod tests {
             joins: std::sync::Mutex::default(),
             skin_bytes: std::sync::Mutex::new(crate::session::skin_budget()),
             restarting: std::sync::atomic::AtomicBool::new(false),
+            packs: crate::packs::Packs::load("", crate::places(64, 8)),
             custom_palettes: rustc_hash::FxHashMap::default(),
             custom_entities: std::sync::Arc::default(),
             custom_entity_ids: None,

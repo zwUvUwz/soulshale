@@ -455,22 +455,18 @@ fn trusted_proxies_are_exempt_from_the_signaling_limits() {
     assert!(!answered("10.0.0.0/8"));
 }
 
-/// All 128 KiB chunks of a multi-megabyte `.mcpack` cross real WebRTC (ICE/DTLS/SCTP)
+/// All 256 KiB chunks of a multi-megabyte `.mcpack` cross real WebRTC (ICE/DTLS/SCTP)
 /// without stalling `NetConn`, dropping segments, or exceeding `max_send_queue`.
 #[test]
 fn nethernet_streams_multi_megabyte_mcpack_chunks() {
     use sha2::{Digest, Sha256};
 
-    let mut blob = vec![0u8; 8 * 1024 * 1024];
-    for (i, b) in blob.iter_mut().enumerate() {
-        *b = u8::try_from(i.checked_rem(251).unwrap_or(0)).unwrap_or(0);
-    }
-    let manifest = br#"{"format_version":2,"header":{"name":"NN Pack","uuid":"e6f7d9a9-d687-4eed-bee6-af8c64cfbd00","version":[1,0,1]}}"#;
-    let mcpack = crate::packs::tests::build_test_zip(&[
-        ("manifest.json", manifest, true),
-        ("blob.bin", &blob, false),
-    ]);
-    let pack = crate::packs::ResourcePack::from_bytes(mcpack.clone()).expect("pack parses");
+    let dir = crate::packs::tests::Dir::new("nn-mcpack-8m");
+    dir.pack("big.mcpack", crate::packs::tests::IDS[0], 8 * 1024 * 1024);
+    let mcpack = std::fs::read(dir.0.join("big.mcpack")).expect("read pack");
+    let packs = dir.load();
+    let offered = packs.intact();
+    let pack = offered.first().expect("pack parses");
 
     let mut pair = Pair::new(1);
     let client_chan = loop {
@@ -489,9 +485,9 @@ fn nethernet_streams_multi_megabyte_mcpack_chunks() {
     let mut reassembled = Vec::with_capacity(mcpack.len());
     let mut to_server = Vec::new();
     let mut got = Vec::new();
-    for idx in 0..pack.chunk_count() {
-        let (off, slice) = pack.chunk(idx).expect("chunk exists");
-        let body = crate::packets::resource_pack_chunk_data(pack.key(), idx, off, slice);
+    for idx in 0..pack.chunks() {
+        let slice = pack.chunk_data(idx).expect("chunk exists");
+        let body = crate::packets::resource_pack_chunk(pack, idx, &slice);
         let mut batch = Vec::new();
         crate::batch::push_packet(&mut batch, crate::packets::id::RESOURCE_PACK_CHUNK_DATA, &body);
         pair.conn.send_game(&batch);
@@ -539,9 +535,9 @@ fn nethernet_streams_multi_megabyte_mcpack_chunks() {
         }
         assert!(done_chunk, "chunk {idx} did not complete over NetherNet SCTP");
         assert_eq!(chunk_buf, batch, "chunk {idx} batch bytes corrupted over SCTP");
-        reassembled.extend_from_slice(slice);
+        reassembled.extend_from_slice(&slice);
     }
     let got_sha: [u8; 32] = Sha256::digest(&reassembled).into();
-    assert_eq!(got_sha, pack.sha256);
+    assert_eq!(got_sha, pack.hash);
     assert_eq!(reassembled, mcpack);
 }

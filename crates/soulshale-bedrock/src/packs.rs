@@ -1,693 +1,453 @@
-//! Bedrock resource pack (`.mcpack` / `.zip`) loading, manifest parsing, and chunk slicing.
+//! The server's resource packs for Bedrock players (`bedrock.resource-packs`): checked and hashed
+//! once at startup, then read from their files chunk by chunk while a player downloads them.
 //!
-//! Reads bounded archives from disk, extracts `manifest.json` using a minimal pure-Rust ZIP
-//! central-directory parser (zero extra dependencies), computes the SHA-256 hash expected by
-//! `ResourcePackDataInfo`, and slices payloads into fixed-size chunks for
-//! `ResourcePackChunkData`.
+//! The data stays on disk: a server with large packs needs no memory for them, and the system
+//! caches the files while players download. A file that changes while the server runs no longer
+//! has the size and hash the players were told, so its pack is left out until the next start
+//! ([`Packs::intact`]).
 
-use std::collections::HashSet;
-use std::fmt;
-use std::io::Read;
-use std::path::Path;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use flate2::read::DeflateDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use soulshale_net::ConnectionLimiter;
+use soulshale_platform::fs::{self, File};
+use soulshale_platform::time::{Instant, SystemTime};
+use soulshale_protocol::types::Uuid;
 
-/// Chunk size advertised in `ResourcePackDataInfo` (128 KiB).
-pub const CHUNK_SIZE: u32 = 128 * 1024;
-/// Maximum number of resource packs loaded from one directory.
-pub const MAX_PACKS: usize = 16;
-/// Maximum uncompressed `.mcpack` file size accepted (64 MiB).
-pub const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum uncompressed `manifest.json` size accepted (256 KiB).
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-/// Maximum ZIP central-directory entries scanned when locating `manifest.json`.
-const MAX_ZIP_ENTRIES: usize = 100_000;
-/// Maximum EOCD search tail (`22`-byte fixed record + `65_535`-byte ZIP comment).
-const MAX_EOCD_SEARCH: usize = 22 + 65_535;
-/// EOCD signature (`PK\x05\x06`).
-const SIG_EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-/// Central directory file header signature (`PK\x01\x02`).
-const SIG_CD: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
-/// Local file header signature (`PK\x03\x04`).
-const SIG_LOCAL: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+use crate::budget::Budget;
 
-/// One validated Bedrock resource pack ready to serve over RakNet or NetherNet.
-#[derive(Clone)]
-pub struct ResourcePack {
-    /// Pack UUID as 128-bit integer (matches `io::write_uuid` order: `hi`, `lo` as LE `u64`s).
+/// Pack data in one chunk.
+pub const CHUNK_SIZE: u32 = 256 << 10;
+/// Largest pack. A client may ask for all chunks of a pack at once: these are 512 requests, far
+/// below the packets it may send in a second.
+const MAX_PACK_SIZE: u64 = 128 << 20;
+const MAX_MANIFEST_SIZE: u64 = 1 << 20;
+/// Longest pack version (it is part of the name in every request).
+const MAX_VERSION: usize = 64;
+/// Packs offered at most.
+pub const MAX_PACKS: usize = 128;
+/// Pack data sent to all players together, at once and per second: downloads leave room on the
+/// server's connection for those who play.
+const UPLOAD: (usize, usize) = (1 << 20, 4 << 20);
+
+/// One resource pack.
+#[derive(Debug)]
+pub struct Pack {
     pub uuid: u128,
-    /// Canonical lowercase hyphenated UUID string.
-    pub uuid_str: String,
-    /// Dotted semantic version string (`"major.minor.patch"`).
+    /// The UUID as text.
+    pub id: String,
     pub version: String,
-    /// Human-readable pack name from `manifest.json`.
+    /// `<uuid>_<version>`: how requests name the pack.
     pub name: String,
-    /// Raw SHA-256 digest of `data` (32 bytes, sent in `ResourcePackDataInfo`).
-    pub sha256: [u8; 32],
-    /// Raw `.mcpack` archive bytes.
-    pub data: Vec<u8>,
-    /// Precomputed key `"<uuid_str>_<version>"`.
-    key: String,
+    pub size: u64,
+    /// SHA-256 of the file.
+    pub hash: [u8; 32],
+    pub ray_tracing: bool,
+    path: PathBuf,
+    file: File,
+    modified: Option<SystemTime>,
+    changed: AtomicBool,
 }
 
-impl fmt::Debug for ResourcePack {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ResourcePack")
-            .field("uuid", &self.uuid_str)
-            .field("version", &self.version)
-            .field("name", &self.name)
-            .field("bytes", &self.data.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ResourcePack {
-    /// Parses and validates an `.mcpack` archive already in memory.
-    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
-        let len_u64 = u64::try_from(data.len()).map_err(|_| "pack size overflow".to_owned())?;
-        if len_u64 == 0 {
-            return Err("pack archive is empty".to_owned());
+impl Pack {
+    fn open(path: &Path) -> Result<Self, String> {
+        // Before opening: opening a pipe would wait for its writer.
+        if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+            return Err("it is not a file".into());
         }
-        if len_u64 > MAX_PACK_BYTES {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.len() > MAX_PACK_SIZE {
             return Err(format!(
-                "pack archive is {len_u64} bytes, above limit {MAX_PACK_BYTES}"
+                "it has {} MiB, at most {} MiB are possible",
+                meta.len().div_ceil(1 << 20),
+                MAX_PACK_SIZE >> 20
             ));
         }
-
-        let manifest_bytes = extract_zip_entry(&data, "manifest.json")?;
-        let manifest: Value = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| format!("invalid manifest.json: {e}"))?;
-        let header = manifest
-            .get("header")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "manifest.json missing header object".to_owned())?;
-
-        let raw_uuid = header
-            .get("uuid")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "manifest.json missing header.uuid".to_owned())?;
-        let (uuid, uuid_str) = parse_uuid(raw_uuid)?;
-
-        let version_arr = header
-            .get("version")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 3)
-            .ok_or_else(|| "manifest.json header.version must be [major, minor, patch]".to_owned())?;
-        let mut parts = [0u64; 3];
-        for (dst, val) in parts.iter_mut().zip(version_arr.iter()) {
-            *dst = val
-                .as_u64()
-                .ok_or_else(|| "manifest.json header.version elements must be non-negative integers".to_owned())?;
+        let manifest = Manifest::read(&file)?;
+        let mut pack = Self {
+            uuid: manifest.uuid.0,
+            id: manifest.uuid.to_string(),
+            name: format!("{}_{}", manifest.uuid, manifest.version),
+            version: manifest.version,
+            size: meta.len(),
+            hash: [0; 32],
+            ray_tracing: manifest.ray_tracing,
+            path: path.to_owned(),
+            file,
+            modified: meta.modified().ok(),
+            changed: AtomicBool::new(false),
+        };
+        let mut hash = Sha256::new();
+        for index in 0..pack.chunks() {
+            hash.update(pack.read(index).map_err(|e| e.to_string())?);
         }
-        let [major, minor, patch] = parts;
-        let version = format!("{major}.{minor}.{patch}");
-        let name = header
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Bedrock Resource Pack")
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(128)
-            .collect();
+        pack.hash = hash.finalize().into();
+        if pack.differs() {
+            return Err("it changed while it was read".into());
+        }
+        Ok(pack)
+    }
 
-        let digest = Sha256::digest(&data);
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(&digest);
-        let key = format!("{uuid_str}_{version}");
+    /// Whether a request with `name` means this pack: its UUID, with or without the version.
+    pub fn is(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.name) || name.eq_ignore_ascii_case(&self.id)
+    }
 
-        Ok(Self {
-            uuid,
-            uuid_str,
-            version,
-            name,
-            sha256,
-            data,
-            key,
+    pub fn chunks(&self) -> u32 {
+        u32::try_from(self.size.div_ceil(u64::from(CHUNK_SIZE))).unwrap_or(0)
+    }
+
+    /// Where chunk `index` starts and how many bytes it has.
+    pub fn chunk(&self, index: u32) -> (u64, usize) {
+        let start = u64::from(index).saturating_mul(u64::from(CHUNK_SIZE));
+        let len = self.size.saturating_sub(start).min(u64::from(CHUNK_SIZE));
+        (start, usize::try_from(len).unwrap_or(0))
+    }
+
+    /// Reads chunk `index` from the file.
+    fn read(&self, index: u32) -> std::io::Result<Vec<u8>> {
+        let (start, len) = self.chunk(index);
+        let mut data = vec![0; len];
+        fs::read_exact_at(&self.file, &mut data, start)?;
+        Ok(data)
+    }
+
+    /// Chunk `index` for a player; `None` if the file is not what the player was told any more.
+    pub fn chunk_data(&self, index: u32) -> Option<Vec<u8>> {
+        let data = self.read(index);
+        // After reading: a change during the read counts, too.
+        (!self.changed()).then_some(data.ok()).flatten()
+    }
+
+    /// Whether the file is not what it was when it was opened.
+    fn differs(&self) -> bool {
+        self.file.metadata().map_or(true, |m| {
+            m.len() != self.size || m.modified().ok() != self.modified
         })
     }
 
-    /// Reads and validates a single `.mcpack` / `.zip` file from disk.
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let meta = std::fs::metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
+    /// Whether the file changed since startup (logged once).
+    fn changed(&self) -> bool {
+        let changed = self.differs();
+        if changed && !self.changed.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "Bedrock resource pack {} changed while the server runs: players get it after the next restart",
+                self.path.display()
+            );
         }
-        if meta.len() > MAX_PACK_BYTES {
-            return Err(format!(
-                "{} is {} bytes, above limit {MAX_PACK_BYTES}",
-                path.display(),
-                meta.len()
-            ));
-        }
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Self::from_bytes(bytes)
-    }
-
-    /// Identifier used in `ResourcePackDataInfo` / `ResourcePackChunk*` (`"<uuid>_<version>"`).
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-
-    /// Archive byte length as `u64`.
-    pub fn size(&self) -> u64 {
-        u64::try_from(self.data.len()).unwrap_or(u64::MAX)
-    }
-
-    /// Total number of [`CHUNK_SIZE`] chunks required to transfer this pack.
-    pub fn chunk_count(&self) -> u32 {
-        let chunk_sz = usize::try_from(CHUNK_SIZE).unwrap_or(131_072);
-        let count = self.data.len().div_ceil(chunk_sz);
-        u32::try_from(count).unwrap_or(u32::MAX)
-    }
-
-    /// Returns `(byte_offset, chunk_slice)` for `index`, or `None` if out of range.
-    pub fn chunk(&self, index: u32) -> Option<(u64, &[u8])> {
-        let chunk_sz = usize::try_from(CHUNK_SIZE).ok()?;
-        let idx = usize::try_from(index).ok()?;
-        let start = idx.checked_mul(chunk_sz)?;
-        if start >= self.data.len() {
-            return None;
-        }
-        let end = start.saturating_add(chunk_sz).min(self.data.len());
-        let slice = self.data.get(start..end)?;
-        let offset = u64::try_from(start).ok()?;
-        Some((offset, slice))
-    }
-
-    /// Matches a client-requested pack ID (`"<uuid>_<version>"` or bare `"<uuid>"`).
-    pub fn matches_id(&self, id: &str) -> bool {
-        id == self.key || id.eq_ignore_ascii_case(&self.key) || id.eq_ignore_ascii_case(&self.uuid_str)
-    }
-
-    /// Lowercase 64-character hex SHA-256 string (for logs and diagnostics).
-    pub fn sha256_hex(&self) -> String {
-        let mut out = String::with_capacity(64);
-        for b in self.sha256 {
-            use fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
+        changed
     }
 }
 
-/// Loads up to [`MAX_PACKS`] valid `.mcpack` / `.zip` resource packs from `dir`.
-///
-/// Entries are sorted by filename for deterministic stack ordering. Invalid archives and duplicate
-/// pack keys are skipped with a warning log so one bad file cannot block server startup.
-pub fn load_packs_from_dir(dir: &Path) -> Result<Vec<ResourcePack>, String> {
-    if !dir.exists() {
-        return Err(format!("directory {} does not exist", dir.display()));
-    }
-    let rd = std::fs::read_dir(dir)
-        .map_err(|e| format!("cannot read directory {}: {e}", dir.display()))?;
+/// What the server needs of a pack's `manifest.json`.
+#[derive(Debug)]
+struct Manifest {
+    uuid: Uuid,
+    version: String,
+    ray_tracing: bool,
+}
 
-    let mut paths = Vec::new();
-    for entry in rd {
-        let Ok(entry) = entry else {
-            continue;
+impl Manifest {
+    fn read(file: &File) -> Result<Self, String> {
+        let mut zip = zip::ZipArchive::new(BufReader::new(file))
+            .map_err(|e| format!("it is not a readable zip archive: {e}"))?;
+        // The list of files of an encrypted pack is encrypted, its manifest is not.
+        if let Ok(contents) = zip.by_name("contents.json") {
+            let mut start = Vec::new();
+            let read = contents.take(16).read_to_end(&mut start);
+            let text = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start);
+            if read.is_err() || !text.trim_ascii_start().starts_with(b"{") {
+                return Err("it is encrypted".into());
+            }
+        }
+        let manifest = zip
+            .by_name("manifest.json")
+            .map_err(|e| format!("no manifest.json at the top of the archive: {e}"))?;
+        let mut json = String::new();
+        // Bounds what is unpacked, whatever size the archive claims.
+        let len = manifest
+            .take(MAX_MANIFEST_SIZE.saturating_add(1))
+            .read_to_string(&mut json)
+            .map_err(|e| format!("manifest.json: {e}"))?;
+        if u64::try_from(len).is_ok_and(|len| len > MAX_MANIFEST_SIZE) {
+            return Err("manifest.json is too large".into());
+        }
+        Self::parse(&json)
+    }
+
+    fn parse(json: &str) -> Result<Self, String> {
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+        let json: Value =
+            serde_json::from_str(json).map_err(|e| format!("manifest.json is not valid: {e}"))?;
+        let list = |key| {
+            json.get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
         };
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+        if !list("modules").any(|m| m.get("type").and_then(Value::as_str) == Some("resources")) {
+            return Err("manifest.json has no module of the type \"resources\"".into());
         }
-        let ext = path
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or_default();
-        if ext == "mcpack" || ext == "zip" {
-            paths.push(path);
+        let header = |key| json.get("header").and_then(|h| h.get(key));
+        Ok(Self {
+            uuid: header("uuid")
+                .and_then(Value::as_str)
+                .and_then(Uuid::parse)
+                .filter(|id| id.0 != 0)
+                .ok_or("manifest.json has no valid header.uuid")?,
+            version: header("version")
+                .and_then(version)
+                .ok_or("manifest.json has no valid header.version")?,
+            ray_tracing: list("capabilities").any(|c| c.as_str() == Some("raytraced")),
+        })
+    }
+}
+
+/// A pack version: `[1, 2, 3]` or, since manifest format 3, semantic versioning (`"1.2.3-beta"`).
+fn version(v: &Value) -> Option<String> {
+    let (numbers, suffix) = match v {
+        Value::Array(a) => (
+            a.iter()
+                .map(|n| u32::try_from(n.as_u64()?).ok())
+                .collect::<Option<Vec<_>>>()?,
+            "",
+        ),
+        Value::String(s) if s.len() <= MAX_VERSION => {
+            let (core, suffix) = s.split_at(s.find(['-', '+']).unwrap_or(s.len()));
+            let numbers = core.split('.').map(|n| n.parse().ok());
+            (numbers.collect::<Option<Vec<u32>>>()?, suffix)
         }
+        _ => return None,
+    };
+    let [major, minor, patch] = numbers[..] else {
+        return None;
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
+    suffix
+        .chars()
+        .all(plain)
+        .then(|| format!("{major}.{minor}.{patch}{suffix}"))
+}
+
+/// The packs of the server and what their downloads share.
+#[derive(Debug)]
+pub struct Packs {
+    list: Vec<Arc<Pack>>,
+    /// Players who are asked about, download or load the packs. That takes longer than a login,
+    /// so they do not take the places of the logins.
+    pub places: Arc<ConnectionLimiter>,
+    upload: Mutex<Budget>,
+}
+
+impl Packs {
+    /// Reads the packs of the folder `dir` (empty: none). A pack that cannot be used is left out
+    /// with a warning.
+    pub fn load(dir: &str, places: Arc<ConnectionLimiter>) -> Self {
+        let mut list = Vec::<Arc<Pack>>::new();
+        for path in archives(dir) {
+            if list.len() >= MAX_PACKS {
+                log::warn!("Only the first {MAX_PACKS} Bedrock resource packs in {dir} are used");
+                break;
+            }
+            let pack = Pack::open(&path).and_then(|pack| {
+                match list.iter().find(|p| p.uuid == pack.uuid) {
+                    Some(p) => Err(format!("it has the same UUID as {}", p.path.display())),
+                    None => Ok(pack),
+                }
+            });
+            match pack {
+                Ok(pack) => {
+                    log::info!(
+                        "Bedrock resource pack {}: version {}, {} KiB",
+                        path.display(),
+                        pack.version,
+                        pack.size.div_ceil(1 << 10)
+                    );
+                    list.push(Arc::new(pack));
+                }
+                Err(e) => log::warn!("Bedrock resource pack {} left out: {e}", path.display()),
+            }
+        }
+        Self {
+            list,
+            places,
+            upload: Mutex::new(Budget::new(UPLOAD, soulshale_platform::time::now())),
+        }
+    }
+
+    /// The packs for a player who joins, without those whose file changed since startup.
+    pub fn intact(&self) -> Vec<Arc<Pack>> {
+        self.list.iter().filter(|p| !p.changed()).cloned().collect()
+    }
+
+    /// Whether `bytes` may be sent now, as far as all players together are concerned.
+    pub fn take_upload(&self, bytes: usize, now: Instant) -> bool {
+        self.upload.lock().is_ok_and(|mut upload| {
+            upload.refill(now);
+            upload.take(bytes)
+        })
+    }
+}
+
+/// The `.mcpack` and `.zip` files in `dir`, by name.
+fn archives(dir: &str) -> Vec<PathBuf> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log::warn!("Cannot read the folder {dir} of the Bedrock resource packs: {e}");
+            return Vec::new();
+        }
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mcpack") || e.eq_ignore_ascii_case("zip"))
+        })
+        .collect();
+    if paths.is_empty() {
+        log::warn!("No Bedrock resource packs (.mcpack or .zip) in the folder {dir}");
     }
     paths.sort();
-
-    let mut packs = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        if packs.len() >= MAX_PACKS {
-            log::warn!(
-                "Bedrock resource pack limit ({MAX_PACKS}) reached; skipping {}",
-                path.display()
-            );
-            break;
-        }
-        match ResourcePack::from_file(&path) {
-            Ok(pack) => {
-                if !seen.insert(pack.key.clone()) {
-                    log::warn!(
-                        "Duplicate Bedrock resource pack {} in {}; skipped",
-                        pack.key,
-                        path.display()
-                    );
-                    continue;
-                }
-                log::info!(
-                    "Loaded Bedrock resource pack '{}' ({}, {} bytes, {} chunks, sha256={})",
-                    pack.name,
-                    pack.key,
-                    pack.data.len(),
-                    pack.chunk_count(),
-                    pack.sha256_hex()
-                );
-                packs.push(pack);
-            }
-            Err(e) => {
-                log::warn!(
-                    "Skipping invalid Bedrock resource pack {}: {e}",
-                    path.display()
-                );
-            }
-        }
-    }
-    Ok(packs)
-}
-
-/// Parses a hyphenated or bare 32-hex UUID into `(u128, canonical_lowercase_hyphenated)`.
-fn parse_uuid(raw: &str) -> Result<(u128, String), String> {
-    let hex: String = raw.trim().chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid UUID {raw:?}"));
-    }
-    let val = u128::from_str_radix(&hex, 16).map_err(|_| format!("invalid UUID {raw:?}"))?;
-    let low = hex.to_ascii_lowercase();
-    let g1 = low.get(0..8).unwrap_or_default();
-    let g2 = low.get(8..12).unwrap_or_default();
-    let g3 = low.get(12..16).unwrap_or_default();
-    let g4 = low.get(16..20).unwrap_or_default();
-    let g5 = low.get(20..32).unwrap_or_default();
-    Ok((val, format!("{g1}-{g2}-{g3}-{g4}-{g5}")))
-}
-
-fn read_u16_le(data: &[u8], offset: usize) -> Option<u16> {
-    let end = offset.checked_add(2)?;
-    let slice = data.get(offset..end)?;
-    let arr: [u8; 2] = slice.try_into().ok()?;
-    Some(u16::from_le_bytes(arr))
-}
-
-fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
-    let end = offset.checked_add(4)?;
-    let slice = data.get(offset..end)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-/// Extracts a single bounded file (such as `manifest.json`) from a ZIP archive in memory.
-fn extract_zip_entry(zip: &[u8], target: &str) -> Result<Vec<u8>, String> {
-    if zip.len() < 22 {
-        return Err("archive too small to be a valid ZIP".to_owned());
-    }
-    let search_start = zip.len().saturating_sub(MAX_EOCD_SEARCH);
-    let mut eocd_pos = None;
-    let mut pos = zip.len().saturating_sub(22);
-    loop {
-        if let Some(sig_end) = pos.checked_add(4)
-            && zip.get(pos..sig_end) == Some(SIG_EOCD.as_slice())
-        {
-            eocd_pos = Some(pos);
-            break;
-        }
-        if pos <= search_start {
-            break;
-        }
-        pos = pos.saturating_sub(1);
-    }
-    let eocd = eocd_pos.ok_or_else(|| "missing ZIP end-of-central-directory record".to_owned())?;
-    let total_entries = usize::from(
-        read_u16_le(zip, eocd.saturating_add(10))
-            .ok_or_else(|| "truncated ZIP EOCD entry count".to_owned())?,
-    );
-    if total_entries > MAX_ZIP_ENTRIES {
-        return Err(format!("ZIP entry count {total_entries} exceeds limit {MAX_ZIP_ENTRIES}"));
-    }
-    let cd_size = usize::try_from(
-        read_u32_le(zip, eocd.saturating_add(12))
-            .ok_or_else(|| "truncated ZIP EOCD directory size".to_owned())?,
-    )
-    .map_err(|_| "ZIP directory size overflow".to_owned())?;
-    let cd_offset = usize::try_from(
-        read_u32_le(zip, eocd.saturating_add(16))
-            .ok_or_else(|| "truncated ZIP EOCD directory offset".to_owned())?,
-    )
-    .map_err(|_| "ZIP directory offset overflow".to_owned())?;
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&e| e <= zip.len())
-        .ok_or_else(|| "ZIP central directory out of bounds".to_owned())?;
-
-    let mut cur = cd_offset;
-    for _ in 0..total_entries {
-        let header_end = cur.checked_add(46).filter(|&e| e <= cd_end)
-            .ok_or_else(|| "truncated ZIP central directory header".to_owned())?;
-        if zip.get(cur..cur.saturating_add(4)) != Some(SIG_CD.as_slice()) {
-            return Err("corrupt ZIP central directory signature".to_owned());
-        }
-        let method = read_u16_le(zip, cur.saturating_add(10)).unwrap_or(u16::MAX);
-        let comp_size = usize::try_from(read_u32_le(zip, cur.saturating_add(20)).unwrap_or(0))
-            .map_err(|_| "ZIP compressed size overflow".to_owned())?;
-        let uncomp_size = u64::from(read_u32_le(zip, cur.saturating_add(24)).unwrap_or(0));
-        let name_len = usize::from(read_u16_le(zip, cur.saturating_add(28)).unwrap_or(0));
-        let extra_len = usize::from(read_u16_le(zip, cur.saturating_add(30)).unwrap_or(0));
-        let comment_len = usize::from(read_u16_le(zip, cur.saturating_add(32)).unwrap_or(0));
-        let local_offset = usize::try_from(read_u32_le(zip, cur.saturating_add(42)).unwrap_or(0))
-            .map_err(|_| "ZIP local offset overflow".to_owned())?;
-
-        let name_end = header_end
-            .checked_add(name_len)
-            .filter(|&e| e <= cd_end)
-            .ok_or_else(|| "truncated ZIP entry name".to_owned())?;
-        let next = name_end
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-            .filter(|&e| e <= cd_end)
-            .ok_or_else(|| "truncated ZIP central directory metadata".to_owned())?;
-
-        let name_bytes = zip.get(header_end..name_end).unwrap_or_default();
-        if let Ok(name) = std::str::from_utf8(name_bytes)
-            && name == target
-        {
-            if uncomp_size > MAX_MANIFEST_BYTES {
-                return Err(format!("{target} exceeds limit {MAX_MANIFEST_BYTES} bytes"));
-            }
-            return read_local_payload(zip, local_offset, method, comp_size, target);
-        }
-        cur = next;
-    }
-
-    Err(format!("{target} not found in archive"))
-}
-
-fn read_local_payload(
-    zip: &[u8],
-    local_offset: usize,
-    method: u16,
-    comp_size: usize,
-    target: &str,
-) -> Result<Vec<u8>, String> {
-    if local_offset.checked_add(30).is_none_or(|e| e > zip.len()) {
-        return Err(format!("invalid local header offset for {target}"));
-    }
-    if zip.get(local_offset..local_offset.saturating_add(4)) != Some(SIG_LOCAL.as_slice()) {
-        return Err(format!("corrupt local header signature for {target}"));
-    }
-    let local_name_len = usize::from(read_u16_le(zip, local_offset.saturating_add(26)).unwrap_or(0));
-    let local_extra_len = usize::from(read_u16_le(zip, local_offset.saturating_add(28)).unwrap_or(0));
-    let data_start = local_offset
-        .checked_add(30)
-        .and_then(|v| v.checked_add(local_name_len))
-        .and_then(|v| v.checked_add(local_extra_len))
-        .ok_or_else(|| format!("local data offset overflow for {target}"))?;
-    let data_end = data_start
-        .checked_add(comp_size)
-        .filter(|&e| e <= zip.len())
-        .ok_or_else(|| format!("compressed payload out of bounds for {target}"))?;
-    let raw = zip.get(data_start..data_end).unwrap_or_default();
-
-    match method {
-        0 => {
-            if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
-                return Err(format!("{target} exceeds limit {MAX_MANIFEST_BYTES} bytes"));
-            }
-            Ok(raw.to_vec())
-        }
-        8 => {
-            let cap = MAX_MANIFEST_BYTES.saturating_add(1);
-            let mut out = Vec::new();
-            let mut dec = DeflateDecoder::new(raw).take(cap);
-            dec.read_to_end(&mut out)
-                .map_err(|e| format!("failed to deflate {target}: {e}"))?;
-            if u64::try_from(out.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
-                return Err(format!(
-                    "{target} expanded past limit {MAX_MANIFEST_BYTES} bytes"
-                ));
-            }
-            Ok(out)
-        }
-        other => Err(format!("unsupported ZIP compression method {other} for {target}")),
-    }
+    paths
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use flate2::Compression;
-    use flate2::write::DeflateEncoder;
     use std::io::Write;
 
-    /// Builds a minimal single-file (or multi-file) ZIP archive in memory for unit tests.
-    pub(crate) fn build_test_zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-        for &(name, payload, deflate) in files {
-            let local_off = u32::try_from(out.len()).unwrap_or(0);
-            let compressed = if deflate {
-                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-                let _ = enc.write_all(payload);
-                enc.finish().unwrap_or_default()
-            } else {
-                payload.to_vec()
-            };
-            let method: u16 = if deflate { 8 } else { 0 };
-            let name_b = name.as_bytes();
-            let name_len = u16::try_from(name_b.len()).unwrap_or(0);
-            let comp_len = u32::try_from(compressed.len()).unwrap_or(0);
-            let uncomp_len = u32::try_from(payload.len()).unwrap_or(0);
+    pub(crate) const IDS: [&str; 2] = [
+        "11111111-2222-3333-4444-555555555555",
+        "aaaaaaaa-2222-3333-4444-555555555555",
+    ];
 
-            out.extend_from_slice(&SIG_LOCAL);
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc unused by manifest extractor
-            out.extend_from_slice(&comp_len.to_le_bytes());
-            out.extend_from_slice(&uncomp_len.to_le_bytes());
-            out.extend_from_slice(&name_len.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(name_b);
-            out.extend_from_slice(&compressed);
+    /// A folder that is removed when the test ends.
+    pub(crate) struct Dir(pub PathBuf);
 
-            cd.extend_from_slice(&SIG_CD);
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&20u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&method.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&comp_len.to_le_bytes());
-            cd.extend_from_slice(&uncomp_len.to_le_bytes());
-            cd.extend_from_slice(&name_len.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&local_off.to_le_bytes());
-            cd.extend_from_slice(name_b);
+    impl Dir {
+        pub(crate) fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("soulshale-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
         }
-        let cd_off = u32::try_from(out.len()).unwrap_or(0);
-        let cd_sz = u32::try_from(cd.len()).unwrap_or(0);
-        let entries = u16::try_from(files.len()).unwrap_or(0);
-        out.extend_from_slice(&cd);
-        out.extend_from_slice(&SIG_EOCD);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&entries.to_le_bytes());
-        out.extend_from_slice(&entries.to_le_bytes());
-        out.extend_from_slice(&cd_sz.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
-    }
 
-    #[test]
-    fn parses_stored_and_deflated_mcpack_and_slices_chunks() {
-        let manifest = br#"{
-            "format_version": 2,
-            "header": {
-                "name": "Demo Pack",
-                "uuid": "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00",
-                "version": [1, 2, 3]
-            }
-        }"#;
-        let big = vec![0xABu8; 300_000];
-        for deflate in [false, true] {
-            let zip = build_test_zip(&[("manifest.json", manifest, deflate), ("blob.bin", &big, false)]);
-            let pack = ResourcePack::from_bytes(zip.clone()).unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(pack.uuid_str, "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00");
-            assert_eq!(pack.version, "1.2.3");
-            assert_eq!(pack.key(), "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00_1.2.3");
-            assert!(pack.chunk_count() >= 3);
+        pub(crate) fn load(&self) -> Packs {
+            Packs::load(self.0.to_str().unwrap(), crate::places(4, 2))
+        }
 
-            let mut reassembled = Vec::with_capacity(pack.data.len());
-            for idx in 0..pack.chunk_count() {
-                let (off, chunk) = pack.chunk(idx).unwrap_or_else(|| panic!("missing chunk {idx}"));
-                assert_eq!(off, u64::try_from(reassembled.len()).unwrap_or(u64::MAX));
-                reassembled.extend_from_slice(chunk);
-            }
-            assert!(pack.chunk(pack.chunk_count()).is_none());
-            assert_eq!(reassembled, zip);
+        /// Writes a pack with `padding` bytes that do not compress away.
+        pub(crate) fn pack(&self, file: &str, id: &str, padding: usize) {
+            let manifest = manifest(id, "[1, 2, 3]", "resources");
+            let zip = archive(&[
+                ("manifest.json", manifest.as_bytes()),
+                ("textures/x", &vec![7; padding]),
+            ]);
+            std::fs::write(self.0.join(file), zip).unwrap();
         }
     }
 
-    #[test]
-    fn rejects_invalid_archives_and_bad_uuids() {
-        assert!(ResourcePack::from_bytes(Vec::new()).is_err());
-        assert!(ResourcePack::from_bytes(b"not a zip archive at all".to_vec()).is_err());
-        let bad_uuid = build_test_zip(&[(
-            "manifest.json",
-            br#"{"header":{"uuid":"not-a-uuid","version":[1,0,0]}}"#,
-            false,
-        )]);
-        assert!(ResourcePack::from_bytes(bad_uuid).is_err());
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(id: &str, version: &str, kind: &str) -> String {
+        format!(
+            r#"{{"header":{{"uuid":"{id}","version":{version}}},"modules":[{{"type":"{kind}"}}]}}"#
+        )
+    }
+
+    fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in files {
+            zip.start_file(*name, stored).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn raknet_pe_client_downloads_multi_chunk_mcpack_and_verifies_sha256() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let manifest = br#"{
-            "format_version": 2,
-            "header": {
-                "name": "Loopback Test Pack",
-                "uuid": "e6f7d9a9-d687-4eed-bee6-af8c64cfbd00",
-                "version": [1, 4, 2]
-            }
-        }"#;
-        let mut blob = vec![0u8; 320_000];
-        for (i, b) in blob.iter_mut().enumerate() {
-            *b = u8::try_from(i.checked_rem(251).unwrap_or(0)).unwrap_or(0);
-        }
-        let mcpack = build_test_zip(&[
-            ("manifest.json", manifest, true),
-            ("textures/test.bin", &blob, false),
-        ]);
-        let pack = ResourcePack::from_bytes(mcpack.clone()).unwrap_or_else(|e| panic!("{e}"));
-        let expected_key = pack.key().to_owned();
-        let expected_sha = pack.sha256;
-
-        let joined = Arc::new(AtomicBool::new(false));
-        let joined_flag = Arc::clone(&joined);
-        let connector: crate::Connector = Arc::new(move |_profile, _addr| {
-            joined_flag.store(true, Ordering::SeqCst);
-            let (to_server, _from_client) = tokio::sync::mpsc::channel(16);
-            let (_to_client, from_server) = soulshale_net::body_channel(16, 65_536);
-            soulshale_net::VirtualConnection {
-                to_server,
-                from_server,
-            }
-        });
-        let config = crate::BedrockConfig {
-            bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            online_mode: false,
-            resource_packs: Arc::new(vec![pack]),
-            resource_packs_required: true,
-            ..crate::BedrockConfig::default()
+    fn manifests_are_read_and_checked() {
+        let parsed = |version: &str| {
+            Manifest::parse(&manifest(&IDS[1].to_uppercase(), version, "resources"))
+                .map(|m| (m.uuid.to_string(), m.version))
         };
-        let status = Arc::new(crate::Status::new("Pack Test", 10));
-        let frontend =
-            crate::Frontend::start(config, connector, status, 1).unwrap_or_else(|e| panic!("{e}"));
-        let addr = frontend.local_addr();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap_or_else(|e| panic!("{e}"));
-        let downloaded = rt
-            .block_on(crate::client::Client::connect_and_download_packs(
-                addr,
-                "2535400000000099",
-                "PeTester",
-                crate::Version::latest(),
-            ))
-            .unwrap_or_else(|e| panic!("PE download failed: {e}"))
-            .1;
-        assert_eq!(downloaded.len(), 1);
-        let got = downloaded.first().unwrap_or_else(|| panic!("missing pack"));
-        assert_eq!(got.key, expected_key);
-        assert_eq!(got.sha256, expected_sha);
-        assert_eq!(got.data, mcpack);
-
-        // Give the server task a moment to process `Completed (3)` and invoke `connector`.
-        rt.block_on(async {
-            for _ in 0..50 {
-                if joined.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-        assert!(
-            joined.load(Ordering::SeqCst),
-            "connector must run after RESOURCE_PACK_CLIENT_RESPONSE Completed(3)"
-        );
-        frontend.shutdown();
+        for (version, read) in [
+            ("[1, 2, 3]", "1.2.3"),
+            (r#""2.0.4""#, "2.0.4"),
+            (r#""1.0.0-beta.2""#, "1.0.0-beta.2"),
+        ] {
+            assert_eq!(parsed(version), Ok((IDS[1].into(), read.into())));
+        }
+        for version in ["[1, 2]", "[1, 2, -3]", r#""1.2""#, r#""1.2.3-ä""#, "{}"] {
+            assert!(parsed(version).is_err(), "{version}");
+        }
+        let read = |id, kind| Manifest::parse(&manifest(id, "[1, 0, 0]", kind));
+        assert!(read(IDS[0], "data").is_err());
+        assert!(read("no-uuid", "resources").is_err());
+        assert!(read("00000000-0000-0000-0000-000000000000", "resources").is_err());
+        assert!(Manifest::parse("[]").is_err());
     }
 
     #[test]
-    fn raknet_pe_client_downloads_real_lab_nieko_mcpack_if_present() {
-        use std::sync::Arc;
-
-        let path = Path::new(
-            r"D:\MC\MC_Soulshale_Test\run\plugins\Nieko\Geyser-RSP\packs\nieko_bedrock_pack.mcpack",
+    fn unusable_packs_are_left_out() {
+        let dir = Dir::new("bedrock-packs-unusable");
+        let write = |file: &str, data: &[u8]| std::fs::write(dir.0.join(file), data).unwrap();
+        let good = manifest(IDS[0], "[1, 0, 0]", "resources");
+        dir.pack("2.mcpack", IDS[0], 10);
+        dir.pack("3-same-uuid.zip", IDS[0], 20);
+        dir.pack("4.ZIP", IDS[1], 10);
+        dir.pack("5.txt", IDS[1], 10);
+        std::fs::create_dir(dir.0.join("6.zip")).unwrap();
+        write("0-damaged.zip", b"PK no archive");
+        write("0-empty.zip", b"");
+        write(
+            "0-nested.zip",
+            &archive(&[("a/manifest.json", good.as_bytes())]),
         );
-        if !path.is_file() {
-            return;
-        }
-        let pack = ResourcePack::from_file(path).unwrap_or_else(|e| panic!("{e}"));
-        let expected_key = pack.key().to_owned();
-        let expected_sha = pack.sha256;
-        let expected_len = pack.data.len();
-        let expected_chunks = pack.chunk_count();
-        let expected_hex = pack.sha256_hex();
-
-        let connector: crate::Connector = Arc::new(|_profile, _addr| {
-            let (to_server, _from_client) = tokio::sync::mpsc::channel(16);
-            let (_to_client, from_server) = soulshale_net::body_channel(16, 65_536);
-            soulshale_net::VirtualConnection {
-                to_server,
-                from_server,
-            }
-        });
-        let config = crate::BedrockConfig {
-            bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            online_mode: false,
-            resource_packs: Arc::new(vec![pack]),
-            resource_packs_required: false,
-            ..crate::BedrockConfig::default()
-        };
-        let status = Arc::new(crate::Status::new("Real Lab Pack Test", 10));
-        let frontend =
-            crate::Frontend::start(config, connector, status, 1).unwrap_or_else(|e| panic!("{e}"));
-        let addr = frontend.local_addr();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .unwrap_or_else(|e| panic!("{e}"));
-        let downloaded = rt
-            .block_on(crate::client::Client::connect_and_download_packs(
-                addr,
-                "2535400000000100",
-                "RealPeTester",
-                crate::Version::latest(),
-            ))
-            .unwrap_or_else(|e| panic!("Real lab PE download failed: {e}"))
-            .1;
-        let got = downloaded.first().unwrap_or_else(|| panic!("missing pack"));
-        assert_eq!(downloaded.len(), 1);
-        assert_eq!(got.key, expected_key);
-        assert_eq!(got.data.len(), expected_len);
-        assert_eq!(got.sha256, expected_sha);
-        println!(
-            "REAL_LAB_PE_DOWNLOAD_OK: key={expected_key} bytes={expected_len} chunks={expected_chunks} sha256={expected_hex}"
+        let large = good.clone() + &" ".repeat(usize::try_from(MAX_MANIFEST_SIZE).unwrap());
+        write(
+            "0-large.zip",
+            &archive(&[("manifest.json", large.as_bytes())]),
         );
-        frontend.shutdown();
+        let encrypted: [(&str, &[u8]); 2] = [
+            ("manifest.json", good.as_bytes()),
+            ("contents.json", b"\0\0\0\0\xfc\xb9\xcf\x9b"),
+        ];
+        write("0-encrypted.zip", &archive(&encrypted));
+        let file = File::create(dir.0.join("0-huge.zip")).unwrap();
+        file.set_len(MAX_PACK_SIZE + 1).unwrap();
+
+        let names: Vec<_> = dir.load().intact().iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, IDS.map(|id| format!("{id}_1.2.3")));
+        assert!(Packs::load("", crate::places(1, 1)).intact().is_empty());
+    }
+
+    #[test]
+    fn a_pack_whose_file_changed_is_not_sent() {
+        let dir = Dir::new("bedrock-packs-changed");
+        dir.pack("a.zip", IDS[0], 10);
+        let packs = dir.load();
+        let pack = packs.intact().pop().unwrap();
+        let data = std::fs::read(dir.0.join("a.zip")).unwrap();
+        assert_eq!(pack.chunk_data(0).as_ref(), Some(&data));
+        assert_eq!(pack.hash, <[u8; 32]>::from(Sha256::digest(&data)));
+        std::fs::write(dir.0.join("a.zip"), b"other").unwrap();
+        assert_eq!(pack.chunk_data(0), None);
+        assert!(packs.intact().is_empty());
     }
 }

@@ -1080,6 +1080,7 @@ mod tests {
                 joins: std::sync::Mutex::default(),
                 skin_bytes: std::sync::Mutex::new(crate::session::skin_budget()),
                 restarting: std::sync::atomic::AtomicBool::new(false),
+                packs: crate::packs::Packs::load("", crate::places(4, 2)),
                 custom_palettes: rustc_hash::FxHashMap::default(),
                 custom_entities: std::sync::Arc::clone(&ce),
                 custom_entity_ids: None,
