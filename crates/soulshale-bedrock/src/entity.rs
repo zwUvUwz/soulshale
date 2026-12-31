@@ -95,6 +95,8 @@ pub struct Data {
     pub custom_name: Option<Option<String>>,
     pub name_visible: Option<bool>,
     pub item: Option<ItemStack>,
+    /// Displayed item on a `minecraft:item_display` entity (metadata index 23).
+    pub displayed_item: Option<ItemStack>,
     /// The baby flag of a mob ([`crate::looks::Mob::baby_index`]).
     pub baby: Option<bool>,
     /// Fuse of primed TNT (index 8) or a sulfur cube (index 19, -1: not lit).
@@ -415,6 +417,8 @@ pub fn read_data(raw: &[u8], kind: &str) -> Data {
                     d.item = Some(s);
                 } else if index == 9 && is_frame {
                     d.frame_item = Some(s);
+                } else if index == 23 && kind == "minecraft:item_display" {
+                    d.displayed_item = Some(s);
                 } else {
                     seen(&mut d, i32::from(s.item));
                 }

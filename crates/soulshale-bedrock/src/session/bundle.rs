@@ -100,7 +100,10 @@ impl Session {
         let Ok(dynamic) = u32::try_from(net) else {
             return;
         };
-        let items = self.version.palette.items();
+        let custom_items = self.shared.custom_items_for(self.version);
+        let items = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items());
         let list = contents(&stack);
         let mut body = Vec::with_capacity(SLOTS.saturating_mul(8));
         for s in list.iter().rev().take(SLOTS) {

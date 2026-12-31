@@ -150,7 +150,10 @@ impl Session {
             }
         }
         let runtime = self.actor(e.entity_id);
-        let items = self.version.palette.items();
+        let custom_items = self.shared.custom_items_for(self.version);
+        let items = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items());
         let eq = self.equipment.entry(e.entity_id).or_default();
         for (slot, stack) in &e.slots {
             if let Some(s) = eq.get_mut(usize::from(*slot)) {

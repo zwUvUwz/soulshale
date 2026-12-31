@@ -39,6 +39,8 @@ mod budget;
 mod chunk;
 pub mod client;
 mod commands;
+mod custom_entities;
+mod custom_items;
 mod data;
 mod dump;
 mod entity;
@@ -75,6 +77,8 @@ use soulshale_platform::net::{TcpListener, UdpSocket};
 use soulshale_protocol::types::GameProfile;
 use tokio::sync::mpsc;
 
+pub use custom_entities::{CustomEntities, CustomEntityDef};
+pub use custom_items::{CustomItemDef, CustomItems};
 pub use forms::{BedrockPlayer, FormHandler, Forms, SendError};
 pub use packs::{ResourcePack, load_packs_from_dir};
 pub use raknet::Limits as RakNetLimits;
@@ -147,6 +151,10 @@ pub struct BedrockConfig {
     pub resource_packs: Arc<Vec<packs::ResourcePack>>,
     /// Whether connecting Bedrock clients must accept the advertised resource packs.
     pub resource_packs_required: bool,
+    /// Custom Bedrock item definitions loaded from Geyser v2 `custom_mappings/*.json`.
+    pub custom_items: Arc<custom_items::CustomItems>,
+    /// Custom `ModelEngine` entity definitions loaded from `custom_mappings/modelengine_models.json`.
+    pub custom_entities: Arc<custom_entities::CustomEntities>,
 }
 
 /// Where the attack cooldown indicator shows (the Java client draws it at the crosshair).
@@ -191,6 +199,8 @@ impl Default for BedrockConfig {
             attack_indicator: AttackIndicator::default(),
             resource_packs: Arc::default(),
             resource_packs_required: false,
+            custom_items: Arc::default(),
+            custom_entities: Arc::default(),
         }
     }
 }
@@ -439,8 +449,13 @@ impl Frontend {
             },
             accepted.join(", ")
         );
-        let entity_types = entity_types();
+    let custom_entity_ids = build_custom_entity_ids(&config.custom_entities);
+    let mut entity_types = entity_types();
+    for ident in config.custom_entities.identifiers() {
+        entity_types.insert(ident.to_owned());
+    }
         let forms = Arc::new(forms::FormRegistry::default());
+        let custom_palettes = build_custom_palettes(&config.custom_items);
         let shared = Arc::new(session::Shared {
             cache: chunk::ChunkCache::new(config.chunk_cache_sections),
             pending: {
@@ -452,6 +467,9 @@ impl Frontend {
                 MAX_OFFERED,
                 MAX_OFFERED_PER_IP.min(config.max_connections_per_ip),
             ),
+            custom_palettes,
+            custom_entities: Arc::clone(&config.custom_entities),
+            custom_entity_ids,
             config,
             connector,
             keys,
@@ -552,6 +570,51 @@ impl Frontend {
     pub fn shutdown(self) {
         self.runtime.shutdown_timeout(Duration::from_secs(1));
     }
+}
+
+/// Appends custom `ModelEngine` identifiers to `AVAILABLE_ACTOR_IDENTIFIERS` when configured.
+fn build_custom_entity_ids(custom: &Arc<custom_entities::CustomEntities>) -> Option<Arc<[u8]>> {
+    if custom.is_empty() {
+        return None;
+    }
+    match custom.append_to_identifiers(data::ENTITY_IDENTIFIERS) {
+        Ok(merged) => Some(Arc::<[u8]>::from(merged)),
+        Err(e) => {
+            log::warn!("Cannot append custom ModelEngine entities: {e}");
+            None
+        }
+    }
+}
+
+/// Pre-builds augmented `ITEM_REGISTRY` bodies and `Items` tables per palette version when custom
+/// items are configured.
+fn build_custom_palettes(
+    custom: &Arc<custom_items::CustomItems>,
+) -> FxHashMap<&'static str, (Arc<[u8]>, Arc<items::Items>)> {
+    let mut map = FxHashMap::default();
+    if custom.is_empty() {
+        return map;
+    }
+    for palette in [
+        &data::V26_40,
+        &data::V26_50,
+        &data::V26_60,
+        &data::V26_70,
+    ] {
+        match custom.append_to_registry(palette.item_registry) {
+            Ok(merged) => {
+                let augmented = palette.items().with_custom(Arc::clone(custom));
+                map.insert(palette.name, (Arc::from(merged), Arc::new(augmented)));
+            }
+            Err(e) => {
+                log::warn!(
+                    "Cannot append custom items to Bedrock {} registry: {e}",
+                    palette.name
+                );
+            }
+        }
+    }
+    map
 }
 
 /// A second descriptor of a listening socket, kept for [`Frontend::hand_over`].

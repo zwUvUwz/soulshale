@@ -866,7 +866,7 @@ pub fn book_content(stack: &ItemStack) -> Option<BookContent> {
 pub type BookContent = (Vec<String>, Option<(String, String, i32)>);
 
 /// The item tables of one palette ([`crate::data::Palette::items`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Items {
     /// Bedrock item id and metadata per Java item id.
     to_bedrock: Vec<(i16, u16)>,
@@ -889,10 +889,12 @@ pub struct Items {
     potions: [u16; 4],
     /// Bedrock id of `minecraft:lodestone_compass` (a Java compass with a lodestone target).
     lodestone_compass: i16,
+    /// Optional custom items loaded from Geyser v2 `custom_mappings/*.json`.
+    custom: Option<std::sync::Arc<crate::custom_items::CustomItems>>,
 }
 
 /// The Bedrock item names of an `item_registry` body.
-fn registry_names(body: &[u8]) -> rustc_hash::FxHashMap<i16, Box<str>> {
+pub(crate) fn registry_names(body: &[u8]) -> rustc_hash::FxHashMap<i16, Box<str>> {
     let mut r = Reader::new(body);
     let mut names = rustc_hash::FxHashMap::default();
     let Ok(n) = r.len("items", 1 << 16) else {
@@ -1008,7 +1010,21 @@ impl Items {
             shield,
             potions,
             lodestone_compass,
+            custom: None,
         }
+    }
+
+    /// Returns a copy of these tables augmented with custom Bedrock item definitions.
+    pub(crate) fn with_custom(
+        &self,
+        custom: std::sync::Arc<crate::custom_items::CustomItems>,
+    ) -> Items {
+        let mut copy = self.clone();
+        for def in custom.entries() {
+            copy.names.insert(def.bedrock_id, def.identifier.clone());
+        }
+        copy.custom = Some(custom);
+        copy
     }
 
     /// Bedrock item id and metadata of a Java item (0 = air for unknown items).
@@ -1244,12 +1260,25 @@ impl Items {
         Some(self.bedrock(model.0)).filter(|b| b.0 != 0)
     }
 
+    /// Custom Bedrock item id resolved from a stack's `minecraft:item_model` component.
+    fn custom_item(&self, stack: &ItemStack) -> Option<i16> {
+        let custom = self.custom.as_ref()?;
+        let raw = stack.component(ids::ITEM_MODEL)?;
+        let name = soulshale_protocol::codec::Reader::new(raw)
+            .string(256)
+            .ok()?;
+        custom.resolve_model(name)
+    }
+
     /// Bedrock id, metadata and block runtime id of a stack; `None` for empty stacks.
     fn parts(&self, stack: &ItemStack) -> Option<(i16, u16, u32, u16)> {
         if stack.is_empty() {
             return None;
         }
         let count = u16::try_from(stack.count.clamp(0, 255)).unwrap_or(0);
+        if let Some(id) = self.custom_item(stack) {
+            return Some((id, 0, 0, count));
+        }
         if let Some((id, meta)) = self.model_item(stack) {
             return Some((id, meta, 0, count));
         }

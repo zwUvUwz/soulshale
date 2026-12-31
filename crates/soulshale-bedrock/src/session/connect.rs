@@ -647,6 +647,9 @@ mod tests {
             joins: std::sync::Mutex::default(),
             skin_bytes: std::sync::Mutex::new(super::skin_budget()),
             restarting: std::sync::atomic::AtomicBool::new(false),
+            custom_palettes: rustc_hash::FxHashMap::default(),
+            custom_entities: std::sync::Arc::default(),
+            custom_entity_ids: None,
         });
         let mut conn = crate::nethernet::tests::connection(None);
         let at_45s = with_pack.started + soulshale_platform::time::Duration::from_secs(45);

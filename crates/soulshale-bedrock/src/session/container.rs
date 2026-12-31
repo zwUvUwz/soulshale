@@ -549,7 +549,10 @@ impl Session {
         let Some(open) = &self.inv.open else {
             return;
         };
-        let items = self.version.palette.items();
+        let custom_items = self.shared.custom_items_for(self.version);
+        let items = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items());
         let mut body = Vec::with_capacity(open.slots.len().saturating_mul(12));
         for s in &open.slots {
             items.write_instance(&mut body, &s.stack, s.net, &self.enchantments);
@@ -747,7 +750,11 @@ impl Session {
         let mut c = crate::nbt::Compound::default();
         c.string("id", "Lectern");
         let content = crate::items::book_content(&book);
-        let name = self.version.palette.items().name(book.item);
+        let custom_items = self.shared.custom_items_for(self.version);
+        let name = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items())
+            .name(book.item);
         match (content, name) {
             (Some((pages, written)), Some((name, meta))) if !book.is_empty() => {
                 let total = i32::try_from(pages.len()).unwrap_or(0);

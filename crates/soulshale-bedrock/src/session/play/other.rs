@@ -142,7 +142,10 @@ impl Session {
             ids::BLOCK_EVENT => self.java_block_event(r),
             ids::UPDATE_RECIPES => {
                 if let Some(list) = crate::recipes::read_stonecutter(r, self.enchantments.tags()) {
-                    let items = self.version.palette.items();
+                    let custom_items = self.shared.custom_items_for(self.version);
+                    let items = custom_items
+                        .as_deref()
+                        .unwrap_or_else(|| self.version.palette.items());
                     let body = self.recipes.set_stonecutter(items, list);
                     self.send(id::CRAFTING_DATA, &body);
                 }
@@ -192,7 +195,10 @@ impl Session {
             ids::RECIPE_BOOK_ADD => {
                 if let Ok(mut book) = pcb::RecipeBookAdd::decode(r) {
                     crate::recipes::resolve_tags(&mut book.entries, self.enchantments.tags());
-                    let items = self.version.palette.items();
+                    let custom_items = self.shared.custom_items_for(self.version);
+                    let items = custom_items
+                        .as_deref()
+                        .unwrap_or_else(|| self.version.palette.items());
                     if let Some(body) = self.recipes.add(items, &book.entries, book.replace) {
                         self.send(id::CRAFTING_DATA, &body);
                     }
@@ -200,7 +206,10 @@ impl Session {
             }
             ids::RECIPE_BOOK_REMOVE => {
                 if let Ok(remove) = pcb::RecipeBookRemove::decode(r) {
-                    let items = self.version.palette.items();
+                    let custom_items = self.shared.custom_items_for(self.version);
+                    let items = custom_items
+                        .as_deref()
+                        .unwrap_or_else(|| self.version.palette.items());
                     let tags = self.enchantments.tags();
                     if let Some(body) = self.recipes.remove(items, tags, &remove.ids) {
                         self.send(id::CRAFTING_DATA, &body);

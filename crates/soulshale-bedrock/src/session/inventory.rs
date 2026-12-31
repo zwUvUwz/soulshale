@@ -977,7 +977,11 @@ impl Session {
 
     pub(super) fn instance(&self, slot: &Slot) -> Vec<u8> {
         let mut out = Vec::with_capacity(16);
-        self.version.palette.items().write_instance(
+        let custom_items = self.shared.custom_items_for(self.version);
+        custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items())
+            .write_instance(
             &mut out,
             &slot.stack,
             slot.net,
@@ -991,7 +995,10 @@ impl Session {
         for menu in 0..MENU {
             self.send_bundle(Target::Menu(menu));
         }
-        let items = self.version.palette.items();
+        let custom_items = self.shared.custom_items_for(self.version);
+        let items = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items());
         let mut main = Vec::with_capacity(36 * 12);
         for i in 0..36usize {
             let menu = if i < 9 { i.saturating_add(36) } else { i };

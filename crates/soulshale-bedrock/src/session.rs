@@ -102,6 +102,28 @@ pub(crate) struct Shared {
     pub skin_bytes: Mutex<Budget>,
     /// A restart keeps the players ([`crate::Frontend::hand_over`]).
     pub restarting: std::sync::atomic::AtomicBool,
+    /// Per-palette augmented `ITEM_REGISTRY` body and `Items` tables when custom items are loaded.
+    pub custom_palettes: FxHashMap<&'static str, (Arc<[u8]>, Arc<crate::items::Items>)>,
+    /// Loaded `ModelEngine` custom Bedrock entities.
+    pub custom_entities: Arc<crate::custom_entities::CustomEntities>,
+    /// Augmented `AVAILABLE_ACTOR_IDENTIFIERS` payload when custom entities are loaded.
+    pub custom_entity_ids: Option<Arc<[u8]>>,
+}
+
+impl Shared {
+    /// Returns the augmented `Items` table for `version` when custom items are registered.
+    pub(super) fn custom_items_for(&self, version: &Version) -> Option<Arc<crate::items::Items>> {
+        self.custom_palettes
+            .get(version.palette.name)
+            .map(|(_, items)| Arc::clone(items))
+    }
+
+    /// Returns the augmented `ITEM_REGISTRY` packet body for `version` when custom items exist.
+    pub(super) fn custom_registry_for(&self, version: &Version) -> Option<Arc<[u8]>> {
+        self.custom_palettes
+            .get(version.palette.name)
+            .map(|(reg, _)| Arc::clone(reg))
+    }
 }
 
 /// Messages to a session from other tasks.
@@ -150,7 +172,9 @@ enum Kind {
     Painting,
     /// An item frame: a frame block on Bedrock at the entity's block.
     Frame,
-    /// An entity Bedrock does not show (markers, block and item displays, cushions).
+    /// A hidden `minecraft:item_display` entity that hosts a `ModelEngine` bone rig.
+    ModelDisplay,
+    /// An entity Bedrock does not show (markers, block displays, non-model item displays, cushions).
     Hidden,
     #[default]
     Actor,
@@ -210,6 +234,8 @@ struct Entity {
     properties: crate::properties::Values,
     /// The gesture of an entity event that is an entity property shows.
     gesture: bool,
+    /// When `kind == Kind::ModelDisplay`, the real Java host entity ID this bone rides.
+    meg_host: Option<i32>,
 }
 
 /// A Java teleport the client has not confirmed yet.
@@ -250,6 +276,11 @@ struct World {
     pending_teleport: Option<PendingTeleport>,
     entities: FxHashMap<i32, Entity>,
     names: FxHashMap<u128, String>,
+    /// Spawned `ModelEngine` custom Bedrock entity mapping: `host_eid -> primary_display_eid`.
+    meg_hosts: FxHashMap<i32, i32>,
+    /// Active Bedrock entity IDs currently displaying a `ModelEngine` model.
+    meg_spawned: FxHashSet<i32>,
+    /// Players listed in `player_list`.
     listed: FxHashSet<u128>,
     /// The Java skins of listed players, NPCs and mannequins (loaded or loading).
     skins: FxHashMap<u128, crate::skin::Texture>,
@@ -1049,6 +1080,8 @@ impl Session {
             pending_teleport: None,
             entities: FxHashMap::default(),
             names: FxHashMap::default(),
+            meg_hosts: FxHashMap::default(),
+            meg_spawned: FxHashSet::default(),
             listed: FxHashSet::default(),
             skins: FxHashMap::default(),
             batch_ack_due: false,
@@ -1191,11 +1224,20 @@ impl Session {
         for definition in crate::properties::sync_packets(self.version) {
             self.send(id::SYNC_ACTOR_PROPERTY, &definition);
         }
-        self.send(id::ITEM_REGISTRY, self.version.palette.item_registry);
+        let custom_reg = self.shared.custom_registry_for(self.version);
+        self.send(
+            id::ITEM_REGISTRY,
+            custom_reg
+                .as_deref()
+                .unwrap_or(self.version.palette.item_registry),
+        );
         self.send(id::BIOME_DEFINITION_LIST, crate::data::BIOME_DEFINITIONS);
+        let custom_actors = self.shared.custom_entity_ids.clone();
         self.send(
             id::AVAILABLE_ACTOR_IDENTIFIERS,
-            crate::data::ENTITY_IDENTIFIERS,
+            custom_actors
+                .as_deref()
+                .unwrap_or(crate::data::ENTITY_IDENTIFIERS),
         );
         self.send(id::CREATIVE_CONTENT, self.version.palette.creative);
         self.send(id::SET_COMMANDS_ENABLED, &bp::set_commands_enabled(true));

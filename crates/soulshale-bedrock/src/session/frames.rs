@@ -130,7 +130,10 @@ fn covers(state: u32) -> bool {
 impl Session {
     /// New entity data of a frame.
     pub(super) fn frame_data(&mut self, entity: i32, data: &entity::Data) {
-        let items = self.version.palette.items();
+        let custom_items = self.shared.custom_items_for(self.version);
+        let items = custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items());
         let Some(f) = self
             .world
             .as_mut()

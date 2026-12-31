@@ -117,7 +117,7 @@ fn is_boat(java: &str) -> bool {
 
 impl Session {
     /// Bedrock unique id of a Java entity id (the own player keeps its first id).
-    fn unique(&self, java: i32) -> i64 {
+    pub(super) fn unique(&self, java: i32) -> i64 {
         match &self.world {
             Some(w) if java == w.java_id => uid(w.entity_id),
             _ => uid(java),
@@ -166,10 +166,22 @@ impl Session {
         for &(p, kind) in &links {
             if let Some(e) = w.entities.get_mut(&p) {
                 e.riding = kind != 0;
+                if e.kind == super::Kind::ModelDisplay {
+                    e.meg_host = (kind != 0).then_some(vehicle);
+                }
             }
         }
         let ridden = self.unique(vehicle);
         for (p, kind) in links {
+            if self
+                .world
+                .as_ref()
+                .and_then(|w| w.entities.get(&p))
+                .is_some_and(|e| e.kind == super::Kind::ModelDisplay)
+            {
+                // Individual ModelEngine display bones are collapsed into a single `meg:*` actor.
+                continue;
+            }
             let rider = self.unique(p);
             self.send(
                 id::SET_ACTOR_LINK,

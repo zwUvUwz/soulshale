@@ -133,6 +133,14 @@ impl Session {
         }
         let block = pos.map(crate::num::floor_i32);
         match java_name {
+            // ModelEngine renders custom mob rigs as `minecraft:item_display` passengers whose
+            // item stacks carry `minecraft:item_model = "modelengine:<raw_id>/<bone>"`. Keep them
+            // pending until metadata index 23 arrives when custom entities are loaded.
+            "minecraft:item_display" if !self.shared.custom_entities.is_empty() => {
+                entity.kind = Kind::ModelDisplay;
+                w.entities.insert(e.entity_id, entity);
+                return;
+            }
             // Nothing on Bedrock shows them.
             "minecraft:marker"
             | "minecraft:block_display"
@@ -381,6 +389,24 @@ impl Session {
             if let Some(player) = removed.as_ref().filter(|r| r.kind == Kind::Player) {
                 self.forget_skin(player.uuid);
             }
+            if let Some(ref removed_ent) = removed
+                && removed_ent.kind == Kind::ModelDisplay
+            {
+                if let Some(host) = removed_ent.meg_host
+                    && let Some(w) = &mut self.world
+                    && w.meg_hosts.get(&host) == Some(&e)
+                {
+                    w.meg_hosts.remove(&host);
+                }
+                let was_spawned = self
+                    .world
+                    .as_mut()
+                    .is_some_and(|w| w.meg_spawned.remove(&e));
+                if was_spawned {
+                    self.send(id::REMOVE_ACTOR, &bp::remove_actor(uid(e)));
+                }
+                continue;
+            }
             let known = removed.is_some_and(|r| {
                 !matches!(
                     r.kind,
@@ -391,6 +417,75 @@ impl Session {
                 self.send(id::REMOVE_ACTOR, &bp::remove_actor(uid(e)));
             }
         }
+    }
+
+    /// Spawns a single native Bedrock `meg:<id>` actor when the first bone of a `ModelEngine`
+    /// `item_display` rig reports its `minecraft:item_model = "modelengine:<id>/<bone>"` stack.
+    fn handle_model_display_data(
+        &mut self,
+        display_eid: i32,
+        displayed_item: Option<&soulshale_protocol::item::ItemStack>,
+    ) {
+        let Some(stack) = displayed_item else {
+            return;
+        };
+        let Some(raw_model) = stack.component(soulshale_protocol::components::ids::ITEM_MODEL)
+        else {
+            return;
+        };
+        let Ok(model_str) = soulshale_protocol::codec::Reader::new(raw_model).string(256) else {
+            return;
+        };
+        let Some(def) = self
+            .shared
+            .custom_entities
+            .resolve_item_model(model_str)
+            .cloned()
+        else {
+            return;
+        };
+        let Some((pos, yaw, pitch, host_eid)) = self.world.as_ref().and_then(|w| {
+            let ent = w.entities.get(&display_eid)?;
+            if w.meg_spawned.contains(&display_eid) {
+                return None;
+            }
+            let host = ent.meg_host?;
+            if w.meg_hosts.contains_key(&host) {
+                return None;
+            }
+            let hpos = w.entities.get(&host).map_or(ent.pos, |h| h.pos);
+            let hyaw = w.entities.get(&host).map_or(ent.yaw, |h| h.yaw);
+            let hpitch = w.entities.get(&host).map_or(ent.pitch, |h| h.pitch);
+            Some((hpos, hyaw, hpitch, host))
+        }) else {
+            return;
+        };
+        if let Some(w) = &mut self.world {
+            w.meg_hosts.insert(host_eid, display_eid);
+            w.meg_spawned.insert(display_eid);
+        }
+        let m = bp::Metadata::default()
+            .long(meta::FLAGS, base_flags(0, false))
+            .float(meta::WIDTH, def.width)
+            .float(meta::HEIGHT, def.height)
+            .float(meta::SCALE, 1.0);
+        let body = bp::add_actor(
+            self.version,
+            uid(display_eid),
+            &def.identifier,
+            f3(pos),
+            [0.0; 3],
+            pitch,
+            yaw,
+            yaw,
+            &m,
+        );
+        self.send(id::ADD_ACTOR, &body);
+        // Attach the Bedrock custom model entity onto the host so movement/removal stays synced.
+        self.send(
+            id::SET_ACTOR_LINK,
+            &bp::set_actor_link(self.unique(host_eid), uid(display_eid), 2, false),
+        );
     }
 
     /// The item entity `e` (waiting for its item) shows once the item is known.
@@ -409,9 +504,10 @@ impl Session {
             ent.kind = Kind::Item;
         }
         let mut stack = Vec::new();
-        self.version
-            .palette
-            .items()
+        let custom_items = self.shared.custom_items_for(self.version);
+        custom_items
+            .as_deref()
+            .unwrap_or_else(|| self.version.palette.items())
             .write_instance(&mut stack, &item, 0, &self.enchantments);
         let body = bp::add_item_actor(uid(d.entity_id), &stack, f3(e.pos), [0.0; 3]);
         self.send(id::ADD_ITEM_ACTOR, &body);
@@ -531,6 +627,10 @@ impl Session {
         (fl, fl2, frozen)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "handles every entity metadata branch in protocol order"
+    )]
     pub(crate) fn java_entity_data(&mut self, d: &pcb::SetEntityData) {
         let own = self
             .world
@@ -561,6 +661,10 @@ impl Session {
             return;
         }
         if e.kind == Kind::Hidden {
+            return;
+        }
+        if e.kind == Kind::ModelDisplay {
+            self.handle_model_display_data(d.entity_id, data.displayed_item.as_ref());
             return;
         }
         if e.kind == Kind::PendingPainting {

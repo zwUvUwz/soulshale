@@ -775,10 +775,10 @@ fn start_bedrock(
         &p.motd,
         u32::try_from(p.max_players).unwrap_or(0),
     ));
-    let resource_packs = {
+    let (resource_packs, custom_items, custom_entities) = {
         let raw = b.resource_packs_dir.trim();
         if raw.is_empty() {
-            Arc::default()
+            (Arc::default(), Arc::default(), Arc::default())
         } else {
             let packs_path = Path::new(raw);
             let resolved = if packs_path.is_absolute() {
@@ -793,14 +793,63 @@ fn start_bedrock(
                         packs.len(),
                         resolved.display()
                     );
-                    Arc::new(packs)
+                    let (custom_items, custom_entities) = if packs.is_empty() {
+                        (Arc::default(), Arc::default())
+                    } else if let Some(mappings_dir) =
+                        soulshale_bedrock::CustomItems::discover_for_packs_dir(&resolved)
+                    {
+                        let items = match soulshale_bedrock::CustomItems::load_from_dir(&mappings_dir)
+                        {
+                            Ok(items) => {
+                                log::info!(
+                                    "Bedrock registered {} custom item definition(s) from {}",
+                                    items.len(),
+                                    mappings_dir.display()
+                                );
+                                Arc::new(items)
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "Bedrock custom_mappings ({}): {e}; skipping custom items",
+                                    mappings_dir.display()
+                                );
+                                Arc::default()
+                            }
+                        };
+                        let entities = soulshale_bedrock::CustomEntities::discover_in_mappings_dir(
+                            &mappings_dir,
+                        )
+                        .map_or_else(Arc::default, |index_path| {
+                            match soulshale_bedrock::CustomEntities::load_from_file(&index_path) {
+                                Ok(ce) => {
+                                    log::info!(
+                                        "Bedrock registered {} custom ModelEngine entity definition(s) from {}",
+                                        ce.len(),
+                                        index_path.display()
+                                    );
+                                    Arc::new(ce)
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Bedrock modelengine_models.json ({}): {e}; skipping custom entities",
+                                        index_path.display()
+                                    );
+                                    Arc::default()
+                                }
+                            }
+                        });
+                        (items, entities)
+                    } else {
+                        (Arc::default(), Arc::default())
+                    };
+                    (Arc::new(packs), custom_items, custom_entities)
                 }
                 Err(e) => {
                     log::warn!(
                         "soulshale.toml bedrock.resource-packs-dir ({}): {e}; serving no Bedrock resource packs",
                         resolved.display()
                     );
-                    Arc::default()
+                    (Arc::default(), Arc::default(), Arc::default())
                 }
             }
         }
@@ -830,6 +879,8 @@ fn start_bedrock(
         },
         resource_packs,
         resource_packs_required: b.resource_packs_required,
+        custom_items,
+        custom_entities,
         ..soulshale_bedrock::BedrockConfig::default()
     };
     let frontend = soulshale_bedrock::Frontend::start_inherited(
