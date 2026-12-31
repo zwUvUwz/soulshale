@@ -606,4 +606,66 @@ mod tests {
         assert_eq!(server_address(":19132"), None);
         assert_eq!(server_address("bad host:19132"), None);
     }
+
+    #[test]
+    fn pack_extraction_gets_extended_timeout_only_with_packs() {
+        let manifest = br#"{"format_version":2,"header":{"name":"T","uuid":"e6f7d9a9-d687-4eed-bee6-af8c64cfbd00","version":[1,0,1]}}"#;
+        let mcpack = crate::packs::tests::build_test_zip(&[("manifest.json", manifest, false)]);
+        let pack = crate::packs::ResourcePack::from_bytes(mcpack).expect("pack");
+
+        let mut with_pack = session();
+        let mut cfg = with_pack.shared.config.clone();
+        cfg.resource_packs = std::sync::Arc::new(vec![pack]);
+        with_pack.shared = std::sync::Arc::new(super::super::Shared {
+            config: cfg,
+            connector: with_pack.shared.connector.clone(),
+            keys: std::sync::Arc::clone(&with_pack.shared.keys),
+            cache: crate::chunk::ChunkCache::new(4),
+            skins: std::sync::Mutex::default(),
+            plain: std::sync::Arc::clone(&with_pack.shared.plain),
+            status: std::sync::Arc::clone(&with_pack.shared.status),
+            guid: with_pack.shared.guid,
+            entity_types: with_pack.shared.entity_types.clone(),
+            java_skins: std::sync::Arc::clone(&with_pack.shared.java_skins),
+            forms: std::sync::Arc::clone(&with_pack.shared.forms),
+            tags: std::sync::Mutex::default(),
+            names: crate::names::Names::default(),
+            pending: crate::places(4, 2),
+            offered: crate::places(4, 2),
+            joins: std::sync::Mutex::default(),
+            skin_bytes: std::sync::Mutex::new(super::skin_budget()),
+            restarting: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut conn = crate::nethernet::tests::connection(None);
+        let at_45s = with_pack.started + soulshale_platform::time::Duration::from_secs(45);
+        conn.last_receive = at_45s;
+        with_pack.link = Link::Net(Box::new(conn));
+        with_pack.phase = Phase::Packs;
+        with_pack.tick(at_45s);
+        assert!(
+            with_pack.closing.is_none(),
+            "client extracting server packs must not time out at 45s"
+        );
+        with_pack.phase = Phase::Joining;
+        with_pack.tick(at_45s);
+        assert!(
+            with_pack.closing.is_none(),
+            "client transitioning from Packs -> Joining after a >30s extraction must not be kicked immediately"
+        );
+        let at_181s = with_pack.started + soulshale_platform::time::Duration::from_secs(181);
+        if let Link::Net(net) = &mut with_pack.link {
+            net.last_receive = at_181s;
+        }
+        with_pack.tick(at_181s);
+        assert!(with_pack.closing.is_some(), "expected kick after PACK_TIMEOUT");
+
+        let mut no_pack = session();
+        let mut conn2 = crate::nethernet::tests::connection(None);
+        let at_31s = no_pack.started + soulshale_platform::time::Duration::from_secs(31);
+        conn2.last_receive = at_31s;
+        no_pack.link = Link::Net(Box::new(conn2));
+        no_pack.phase = Phase::Packs;
+        no_pack.tick(at_31s);
+        assert!(no_pack.closing.is_some(), "expected kick after login_timeout");
+    }
 }

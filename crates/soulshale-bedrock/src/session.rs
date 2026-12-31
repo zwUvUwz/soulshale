@@ -67,6 +67,9 @@ const PRE_LOGIN_SEND_QUEUE: usize = 256 << 10;
 /// Time a client has to send its login (a real client sends it within a second or two; the
 /// rest of the login keeps [`BedrockConfig::login_timeout`]).
 const PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time an authenticated client may spend downloading and unpacking server-served resource packs
+/// (packs with thousands of entries can take 30–90s to extract on NTFS / mobile flash storage).
+const PACK_TIMEOUT: Duration = Duration::from_secs(180);
 /// Time for the first datagram of a client that offered a session through LAN discovery (it
 /// sends one as soon as it has the answer).
 const OFFER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -863,8 +866,14 @@ impl Session {
             self.close_silently("the client never came");
             return;
         }
-        if self.phase != Phase::Playing
-            && now.saturating_duration_since(self.started) > c.login_timeout
+        let login_limit = if matches!(self.phase, Phase::Packs | Phase::Joining)
+            && !c.resource_packs.is_empty()
+        {
+            c.login_timeout.max(PACK_TIMEOUT)
+        } else {
+            c.login_timeout
+        };
+        if self.phase != Phase::Playing && now.saturating_duration_since(self.started) > login_limit
         {
             self.kick("Login timed out");
             return;
