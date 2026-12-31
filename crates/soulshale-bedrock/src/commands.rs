@@ -75,10 +75,26 @@ impl Builder {
 
     /// The enum `name` with `values` (the first definition of a name wins).
     fn enumeration<'a>(&mut self, name: &str, values: impl IntoIterator<Item = &'a str>) -> u32 {
+        let lower = name.to_ascii_lowercase();
+        let name = if lower == name {
+            name
+        } else {
+            lower.as_str()
+        };
         if let Some(&i) = self.enum_index.get(name) {
             return i;
         }
-        let indices = values.into_iter().map(|v| self.value(v)).collect();
+        let indices = values
+            .into_iter()
+            .map(|v| {
+                let lv = v.to_ascii_lowercase();
+                if lv == v {
+                    self.value(v)
+                } else {
+                    self.value(&lv)
+                }
+            })
+            .collect();
         let i = u32::try_from(self.enums.len()).unwrap_or(u32::MAX);
         self.enums.push((name.to_owned(), indices));
         self.enum_index.insert(name.to_owned(), i);
@@ -105,11 +121,12 @@ impl Builder {
         if self.probes.len() >= MAX_PROBES {
             return None;
         }
-        let mut unique = name.to_owned();
+        let mut unique = name.to_ascii_lowercase();
+        let base = unique.clone();
         let mut n = 1u32;
         while self.probes.iter().any(|p| p.name == unique) {
             n = n.saturating_add(1);
-            unique = format!("{name}{n}");
+            unique = format!("{base}{n}");
         }
         self.probes.push(Probe {
             name: unique,
@@ -138,8 +155,8 @@ impl Builder {
             ("minecraft:gamemode", _) => {
                 ENUM | VALID
                     | self.enumeration(
-                        "GameMode",
-                        ["survival", "creative", "adventure", "spectator"],
+                        "gamemode",
+                        ["survival", "creative", "adventure", "spectator", "0", "1", "2", "3", "s", "c", "a", "sp"],
                     )
             }
             ("minecraft:item_stack" | "minecraft:item_predicate", _) => self
@@ -157,7 +174,7 @@ impl Builder {
             _ => simple(arg::STRING),
         };
         Param {
-            name: name.to_owned(),
+            name: name.to_ascii_lowercase(),
             kind,
             optional: false,
         }
@@ -214,14 +231,17 @@ fn walk(
             continue;
         };
         let (param, next) = match tree.nodes.get(child).map(|n| &n.kind) {
-            Some(NodeKind::Literal(l)) => (
-                Param {
-                    name: l.clone(),
-                    kind: ENUM | VALID | b.enumeration(l, [l.as_str()]),
-                    optional: false,
-                },
-                line.as_ref().map(|s| format!("{s}{l} ")),
-            ),
+            Some(NodeKind::Literal(l)) => {
+                let lower = l.to_ascii_lowercase();
+                (
+                    Param {
+                        name: lower.clone(),
+                        kind: ENUM | VALID | b.enumeration(&lower, [lower.as_str()]),
+                        optional: false,
+                    },
+                    line.as_ref().map(|s| format!("{s}{l} ")),
+                )
+            }
             Some(NodeKind::Argument {
                 name,
                 parser,
@@ -293,7 +313,7 @@ pub fn available_commands(tree: &CommandTree) -> (Vec<u8>, Vec<Probe>) {
             kind: VALID | arg::RAW_TEXT,
             optional: true,
         }]);
-        commands.push((name.clone(), overloads));
+        commands.push((name.to_ascii_lowercase(), overloads));
     }
     let mut out = Vec::with_capacity(4096);
     io::write_len(&mut out, b.values.len());
@@ -414,8 +434,8 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("gamemode"));
         assert!(text.contains("spectator"));
-        assert!(text.contains("GameMode"));
         assert!(text.contains("target"));
+        assert!(!text.contains("GameMode"));
     }
 
     #[test]
@@ -450,5 +470,57 @@ mod tests {
         );
         // The soft enum is declared (empty) after the commands.
         assert!(body.ends_with(&[2, b'i', b'd', 0, 0]));
+    }
+
+    #[test]
+    fn mixed_case_literals_and_enum_names_are_lowercased_for_bedrock() {
+        let tree = CommandTree {
+            root: 0,
+            nodes: vec![
+                node(NodeKind::Root, false, vec![1]),
+                node(NodeKind::Literal("team".into()), false, vec![2]),
+                node(NodeKind::Literal("modify".into()), false, vec![3, 4, 5]),
+                node(NodeKind::Literal("displayName".into()), true, vec![]),
+                node(NodeKind::Literal("friendlyFire".into()), true, vec![]),
+                node(NodeKind::Literal("nametagVisibility".into()), false, vec![6]),
+                node(NodeKind::Literal("hideForOtherTeams".into()), true, vec![]),
+            ],
+        };
+        let (body, _) = available_commands(&tree);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("displayname"));
+        assert!(text.contains("friendlyfire"));
+        assert!(text.contains("hideforotherteams"));
+        assert!(!text.contains("displayName"));
+        assert!(!text.contains("friendlyFire"));
+        assert!(!text.contains("hideForOtherTeams"));
+    }
+
+    #[test]
+    fn gamemode_enum_includes_short_aliases() {
+        let tree = CommandTree {
+            root: 0,
+            nodes: vec![
+                node(NodeKind::Root, false, vec![1]),
+                node(NodeKind::Literal("gamemode".into()), false, vec![2]),
+                node(
+                    NodeKind::Argument {
+                        name: "gamemode".into(),
+                        parser: Parser {
+                            name: "minecraft:gamemode",
+                            props: ParserProps::None,
+                        },
+                        suggestions: None,
+                    },
+                    true,
+                    vec![],
+                ),
+            ],
+        };
+        let (body, _) = available_commands(&tree);
+        let text = String::from_utf8_lossy(&body);
+        for val in ["survival", "creative", "adventure", "spectator", "0", "1", "2", "3"] {
+            assert!(text.contains(val), "missing gamemode value {val}");
+        }
     }
 }

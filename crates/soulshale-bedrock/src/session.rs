@@ -1236,15 +1236,26 @@ impl Session {
         let Some(w) = &self.world else {
             return;
         };
+        self.publish_chunks_at(floor_i32(w.pos[0]) >> 4, floor_i32(w.pos[2]) >> 4);
+    }
+
+    fn publish_chunks_at(&mut self, chunk_x: i32, chunk_z: i32) {
+        let Some(w) = &self.world else {
+            return;
+        };
         if !w.started {
             return;
         }
         let pos = [
-            floor_i32(w.pos[0]),
+            chunk_x.saturating_mul(16).saturating_add(8),
             floor_i32(w.pos[1]),
-            floor_i32(w.pos[2]),
+            chunk_z.saturating_mul(16).saturating_add(8),
         ];
-        let radius = u32::try_from(self.effective_radius().saturating_mul(16)).unwrap_or(0);
+        // Add +2 chunk margin (32 blocks) matching Java's `include_neighbors` buffer so Bedrock
+        // never culls visible edge chunks while walking/turning inside the server's chunk view.
+        let radius =
+            u32::try_from(self.effective_radius().saturating_add(2).saturating_mul(16))
+                .unwrap_or(0);
         self.send(
             id::NETWORK_CHUNK_PUBLISHER_UPDATE,
             &bp::chunk_publisher_update(pos, radius),

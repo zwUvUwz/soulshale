@@ -396,9 +396,18 @@ impl Session {
         let Some(w) = &mut self.world else {
             return;
         };
+        let old_chunk = (
+            crate::num::floor_i32(w.pos[0]) >> 4,
+            crate::num::floor_i32(w.pos[2]) >> 4,
+        );
+        let new_chunk = (
+            crate::num::floor_i32(feet[0]) >> 4,
+            crate::num::floor_i32(feet[2]) >> 4,
+        );
         w.pos = feet;
         w.yaw = i.yaw;
         w.pitch = i.pitch;
+        let crossed_chunk = new_chunk != old_chunk;
         self.combat.motion = i.delta;
         self.combat.client_tick = i.tick;
         // A step up collides with the ground while it moves up; so does a head with a ceiling.
@@ -484,6 +493,9 @@ impl Session {
             });
         }
         self.java_send(&psb::ClientTickEnd);
+        if crossed_chunk {
+            self.publish_chunks_at(new_chunk.0, new_chunk.1);
+        }
     }
 
     // ---- Java input ---------------------------------------------------------------------
@@ -667,5 +679,51 @@ mod tests {
         no_pack.phase = Phase::Packs;
         no_pack.tick(at_31s);
         assert!(no_pack.closing.is_some(), "expected kick after login_timeout");
+    }
+
+    #[test]
+    fn publish_chunks_adds_margin_and_centers_on_chunk() {
+        let mut s = session();
+        let layout = crate::chunk::Layout::for_dimension("minecraft:overworld", -64, 384);
+        s.reset_world(
+            layout,
+            soulshale_protocol::packets::play::clientbound::GameMode::Survival,
+            false,
+        );
+        let w = s.world.as_mut().expect("world");
+        w.started = true;
+        w.pos = [-112.0, -60.0, -82.0];
+        s.chunk_radius = 4;
+        s.combat.server_radius = Some(4);
+        s.held.clear();
+        s.phase = Phase::Joining;
+        w.started = false;
+        let _ = w;
+        s.world.as_mut().unwrap().started = true;
+        // Write directly via packet helper check + call publish_chunks_at with dump or inspect link:
+        let dump_dir = std::env::temp_dir().join(format!("soulshale_pub_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dump_dir);
+        let _ = std::fs::create_dir_all(&dump_dir);
+        s.dump = crate::dump::Dump::open(
+            &dump_dir,
+            "127.0.0.1:19132".parse().unwrap(),
+            soulshale_platform::time::now(),
+        );
+        s.publish_chunks_at(-7, -6);
+        // Drop the dump so the BufWriter flushes cleanly before reading.
+        s.dump = None;
+        let files: Vec<_> = std::fs::read_dir(&dump_dir).unwrap().flatten().collect();
+        let raw = std::fs::read(files[0].path()).unwrap();
+        let _ = std::fs::remove_dir_all(&dump_dir);
+        // Header: "VLBD1\n" (6) + kind (1) + ms (4) + pid (4) + len (4) + body
+        assert_eq!(raw.get(..6), Some(&b"VLBD1\n"[..]));
+        let pid = u32::from_le_bytes(raw[11..15].try_into().unwrap());
+        let len = u32::from_le_bytes(raw[15..19].try_into().unwrap()) as usize;
+        assert_eq!(pid, crate::packets::id::NETWORK_CHUNK_PUBLISHER_UPDATE);
+        let mut r = crate::io::Reader::new(&raw[19..19 + len]);
+        assert_eq!(r.vari32().unwrap(), -7 * 16 + 8);
+        assert_eq!(r.vari32().unwrap(), -60);
+        assert_eq!(r.vari32().unwrap(), -6 * 16 + 8);
+        assert_eq!(r.varu32().unwrap(), (4 + 2) * 16);
     }
 }

@@ -108,7 +108,9 @@ impl Session {
                 }
                 self.spawn_if_ready();
             }
-            ClientboundPlay::SetChunkCacheCenter(_) => self.publish_chunks(),
+            ClientboundPlay::SetChunkCacheCenter(c) => {
+                self.publish_chunks_at(c.x, c.z);
+            }
             ClientboundPlay::SetChunkCacheRadius(r) => {
                 self.combat.server_radius = Some(r.radius);
                 let radius = self.effective_radius();
