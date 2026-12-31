@@ -407,6 +407,12 @@ impl Session {
                 }
                 continue;
             }
+            if let Some(w) = &mut self.world
+                && let Some(disp) = w.meg_hosts.remove(&e)
+                && w.meg_spawned.remove(&disp)
+            {
+                self.send(id::REMOVE_ACTOR, &bp::remove_actor(uid(disp)));
+            }
             let known = removed.is_some_and(|r| {
                 !matches!(
                     r.kind,
@@ -419,8 +425,8 @@ impl Session {
         }
     }
 
-    /// Spawns a single native Bedrock `meg:<id>` actor when the first bone of a `ModelEngine`
-    /// `item_display` rig reports its `minecraft:item_model = "modelengine:<id>/<bone>"` stack.
+    /// Caches a `ModelEngine` bone's `minecraft:item_model` string and triggers spawning once
+    /// both `meg_model` and `meg_host` are known (handles either packet order cleanly).
     fn handle_model_display_data(
         &mut self,
         display_eid: i32,
@@ -436,19 +442,29 @@ impl Session {
         let Ok(model_str) = soulshale_protocol::codec::Reader::new(raw_model).string(256) else {
             return;
         };
-        let Some(def) = self
-            .shared
-            .custom_entities
-            .resolve_item_model(model_str)
-            .cloned()
-        else {
+        if self.shared.custom_entities.resolve_item_model(model_str).is_none() {
             return;
-        };
-        let Some((pos, yaw, pitch, host_eid)) = self.world.as_ref().and_then(|w| {
+        }
+        if let Some(ent) = self
+            .world
+            .as_mut()
+            .and_then(|w| w.entities.get_mut(&display_eid))
+        {
+            ent.meg_model = Some(Box::from(model_str));
+        }
+        self.try_spawn_meg_actor(display_eid);
+    }
+
+    /// Spawns a single native Bedrock `meg:<id>` actor for `display_eid` once both its resolved
+    /// `meg_model` and riding `meg_host` are known.
+    pub(in crate::session) fn try_spawn_meg_actor(&mut self, display_eid: i32) {
+        let Some((def, pos, yaw, pitch, host_eid)) = self.world.as_ref().and_then(|w| {
             let ent = w.entities.get(&display_eid)?;
             if w.meg_spawned.contains(&display_eid) {
                 return None;
             }
+            let model_str = ent.meg_model.as_deref()?;
+            let def = self.shared.custom_entities.resolve_item_model(model_str)?.clone();
             let host = ent.meg_host?;
             if w.meg_hosts.contains_key(&host) {
                 return None;
@@ -456,7 +472,7 @@ impl Session {
             let hpos = w.entities.get(&host).map_or(ent.pos, |h| h.pos);
             let hyaw = w.entities.get(&host).map_or(ent.yaw, |h| h.yaw);
             let hpitch = w.entities.get(&host).map_or(ent.pitch, |h| h.pitch);
-            Some((hpos, hyaw, hpitch, host))
+            Some((def, hpos, hyaw, hpitch, host))
         }) else {
             return;
         };
@@ -1026,5 +1042,110 @@ mod tests {
         assert!(holds(&sent, 0, false), "drowning");
         let sent = own_data(&mut s, &[1, 1, 0xac, 0x02]);
         assert!(holds(&sent, 300, true), "surfaced");
+    }
+
+    #[test]
+    fn modelengine_rig_spawns_once_in_either_packet_order_and_cleans_up_with_host() {
+        let idx = serde_json::json!({
+            "format_version": 1,
+            "models": [{
+                "raw_id": "lr_owlbear",
+                "identifier": "meg:lr_owlbear",
+                "width": 1.6,
+                "height": 2.1,
+                "animations": ["idle"]
+            }]
+        });
+        let ce = std::sync::Arc::new(crate::custom_entities::CustomEntities::from_index_json(&idx).unwrap());
+        let build_session = || {
+            let mut s = super::super::super::skins::tests::session();
+            let mut cfg = s.shared.config.clone();
+            cfg.custom_entities = std::sync::Arc::clone(&ce);
+            s.shared = std::sync::Arc::new(super::super::super::Shared {
+                config: cfg,
+                connector: s.shared.connector.clone(),
+                keys: std::sync::Arc::clone(&s.shared.keys),
+                cache: crate::chunk::ChunkCache::new(1),
+                skins: std::sync::Mutex::default(),
+                plain: std::sync::Arc::clone(&s.shared.plain),
+                status: std::sync::Arc::clone(&s.shared.status),
+                guid: 0,
+                entity_types: rustc_hash::FxHashSet::default(),
+                java_skins: std::sync::Arc::clone(&s.shared.java_skins),
+                forms: std::sync::Arc::clone(&s.shared.forms),
+                tags: std::sync::Mutex::default(),
+                names: crate::names::Names::default(),
+                pending: crate::places(4, 2),
+                offered: crate::places(4, 2),
+                joins: std::sync::Mutex::default(),
+                skin_bytes: std::sync::Mutex::new(crate::session::skin_budget()),
+                restarting: std::sync::atomic::AtomicBool::new(false),
+                custom_palettes: rustc_hash::FxHashMap::default(),
+                custom_entities: std::sync::Arc::clone(&ce),
+                custom_entity_ids: None,
+            });
+            s
+        };
+        let add_display = |s: &mut Session, eid: i32| {
+            s.java_packet(
+                SharedPacket::of(&AddEntity {
+                    entity_id: eid,
+                    uuid: Uuid(u128::try_from(eid).unwrap_or(1)),
+                    entity_type: i32::from(soulshale_data::entity::ids::ITEM_DISPLAY.0),
+                    position: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                    movement: LpVec3(Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+                    x_rot: 0,
+                    y_rot: 0,
+                    y_head_rot: 0,
+                    data: 0,
+                })
+                .body(),
+            );
+        };
+        let send_model = |s: &mut Session, eid: i32, bone: &str| {
+            let item = soulshale_data::item::ids::LEATHER_HORSE_ARMOR.0;
+            let comp_id = soulshale_protocol::components::ids::ITEM_MODEL;
+            let mut meta_bytes = vec![23, 7, 1]; // index=23, ITEM_STACK=7, count=1
+            soulshale_protocol::codec::write_varint(&mut meta_bytes, i32::from(item));
+            soulshale_protocol::codec::write_varint(&mut meta_bytes, 1); // 1 added component
+            soulshale_protocol::codec::write_varint(&mut meta_bytes, 0); // 0 removed
+            soulshale_protocol::codec::write_varint(&mut meta_bytes, i32::from(comp_id));
+            soulshale_protocol::codec::write_str(&mut meta_bytes, &format!("modelengine:lr_owlbear/{bone}"));
+            meta_bytes.push(0xff);
+            s.java_packet(
+                SharedPacket::of(&SetEntityData {
+                    entity_id: eid,
+                    items: RawBytes(meta_bytes),
+                })
+                .body(),
+            );
+        };
+        let attach = |s: &mut Session, host: i32, passengers: Vec<i32>| {
+            s.java_passengers(host, passengers);
+        };
+
+        // Case 1: `SetEntityData` arrives BEFORE `SetPassengers`.
+        let mut s = build_session();
+        add_display(&mut s, 100);
+        add_display(&mut s, 101);
+        s.held.clear();
+        send_model(&mut s, 100, "body");
+        send_model(&mut s, 101, "head");
+        assert_eq!(s.held.iter().filter(|(p, _)| *p == id::ADD_ACTOR).count(), 0);
+        attach(&mut s, 50, vec![100, 101]);
+        assert_eq!(s.held.iter().filter(|(p, _)| *p == id::ADD_ACTOR).count(), 1);
+        s.held.clear();
+        s.remove_entities(&[50]);
+        assert!(s.world.as_ref().is_some_and(|w| w.meg_hosts.is_empty() && w.meg_spawned.is_empty()));
+        assert_eq!(s.held.iter().filter(|(p, _)| *p == id::REMOVE_ACTOR).count(), 1);
+
+        // Case 2: `SetPassengers` arrives BEFORE `SetEntityData`.
+        let mut s2 = build_session();
+        add_display(&mut s2, 200);
+        s2.held.clear();
+        attach(&mut s2, 60, vec![200]);
+        assert_eq!(s2.held.iter().filter(|(p, _)| *p == id::ADD_ACTOR).count(), 0);
+        send_model(&mut s2, 200, "body");
+        assert_eq!(s2.held.iter().filter(|(p, _)| *p == id::ADD_ACTOR).count(), 1);
     }
 }

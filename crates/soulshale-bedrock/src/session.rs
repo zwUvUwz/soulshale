@@ -236,6 +236,8 @@ struct Entity {
     gesture: bool,
     /// When `kind == Kind::ModelDisplay`, the real Java host entity ID this bone rides.
     meg_host: Option<i32>,
+    /// When `kind == Kind::ModelDisplay`, the resolved `modelengine:<id>` `item_model` string.
+    meg_model: Option<Box<str>>,
 }
 
 /// A Java teleport the client has not confirmed yet.

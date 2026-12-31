@@ -172,13 +172,27 @@ impl Session {
             }
         }
         let ridden = self.unique(vehicle);
+        let mut to_spawn_meg = Vec::new();
         for (p, kind) in links {
-            if self
+            let is_meg = self
                 .world
                 .as_ref()
                 .and_then(|w| w.entities.get(&p))
-                .is_some_and(|e| e.kind == super::Kind::ModelDisplay)
-            {
+                .is_some_and(|e| e.kind == super::Kind::ModelDisplay);
+            if is_meg {
+                if kind == 0 {
+                    let removed = self.world.as_mut().is_some_and(|w| {
+                        if w.meg_hosts.get(&vehicle) == Some(&p) {
+                            w.meg_hosts.remove(&vehicle);
+                        }
+                        w.meg_spawned.remove(&p)
+                    });
+                    if removed {
+                        self.send(id::REMOVE_ACTOR, &bp::remove_actor(super::uid(p)));
+                    }
+                } else {
+                    to_spawn_meg.push(p);
+                }
                 // Individual ModelEngine display bones are collapsed into a single `meg:*` actor.
                 continue;
             }
@@ -190,6 +204,9 @@ impl Session {
             if p != own {
                 self.send_actor_flags(p);
             }
+        }
+        for display_eid in to_spawn_meg {
+            self.try_spawn_meg_actor(display_eid);
         }
     }
 
